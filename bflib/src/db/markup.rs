@@ -307,20 +307,34 @@ fn base_stats_points_and_static_repair(obj: &Objective) -> CompactString {
     stat_plain_row("Points", &format_compact!("{}", obj.points))
 }
 
-/// Infobar row: `{bar}{gap}{value}{gap}{label}`.
-fn stat_row(bar: &str, value: &str, label: &'static str) -> CompactString {
-    format_compact!(
-        "{}{}{}{}{}",
-        bar,
-        STAT_BAR_GAP,
-        stat_value_column(value),
-        STAT_BAR_GAP,
-        label
-    )
+/// Infobar row: `{bar}{gap}{value}{gap}{label}`, or `{bar}{gap}{label}` when numeric % hidden.
+fn stat_row(bar: &str, value: Option<&str>, label: &'static str) -> CompactString {
+    match value {
+        Some(value) => format_compact!(
+            "{}{}{}{}{}",
+            bar,
+            STAT_BAR_GAP,
+            stat_value_column(value),
+            STAT_BAR_GAP,
+            label
+        ),
+        None => format_compact!("{}{}{}", bar, STAT_BAR_GAP, label),
+    }
 }
 
-fn stat_infobar_row(bar: &str, value: u8, label: &'static str) -> CompactString {
-    stat_row(bar, &format_compact!("{}", value.min(100)), label)
+fn stat_infobar_row(
+    bar: &str,
+    value: u8,
+    label: &'static str,
+    hide_numeric: bool,
+) -> CompactString {
+    let pct = format_compact!("{}", value.min(100));
+    let value = if hide_numeric {
+        None
+    } else {
+        Some(pct.as_str())
+    };
+    stat_row(bar, value, label)
 }
 
 fn stat_fuel_infobar_row(bar: &str, amounts: &str, kind_count: u8) -> CompactString {
@@ -345,36 +359,57 @@ fn objective_stats_text(
     let get_idx = |val: u8| -> usize { (val as usize * 12 / 100).min(12) };
     let production = production_pct_for_display(cfg, persisted, obj);
     let lead = objective_stats_leading_newlines(obj, limited);
+    let hide_pct = cfg.hide_markup_numeric_percentages;
     match (&obj.kind, limited) {
         (ObjectiveKind::Production, true) => {
             format_compact!(
                 "{}{}",
                 lead,
-                stat_infobar_row(BAR_LOOKUP[get_idx(production)], production, "Production")
+                stat_infobar_row(
+                    BAR_LOOKUP[get_idx(production)],
+                    production,
+                    "Production",
+                    hide_pct
+                )
             )
         }
         (ObjectiveKind::Production, false) => {
             format_compact!(
                 "{}{}\n{}",
                 lead,
-                stat_infobar_row(BAR_LOOKUP[get_idx(production)], production, "Production"),
+                stat_infobar_row(
+                    BAR_LOOKUP[get_idx(production)],
+                    production,
+                    "Production",
+                    hide_pct
+                ),
                 base_stats_points_and_static_repair(obj),
             )
         }
         (ObjectiveKind::Logistics, true) if !obj.is_occupied_logistics_hub() => format_compact!(
             "{}{}\n{}\n{}",
             lead,
-            stat_infobar_row(BAR_LOOKUP[get_idx(production)], production, "Production"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi"),
+            stat_infobar_row(
+                BAR_LOOKUP[get_idx(production)],
+                production,
+                "Production",
+                hide_pct
+            ),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health", hide_pct),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi", hide_pct),
         ),
         (ObjectiveKind::Logistics, false) if !obj.is_occupied_logistics_hub() => format_compact!(
             "{}{}\n{}\n{}\n{}\n{}\n{}",
             lead,
-            stat_infobar_row(BAR_LOOKUP[get_idx(production)], production, "Production"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.supply)], obj.supply, "Supply"),
+            stat_infobar_row(
+                BAR_LOOKUP[get_idx(production)],
+                production,
+                "Production",
+                hide_pct
+            ),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health", hide_pct),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi", hide_pct),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.supply)], obj.supply, "Supply", hide_pct),
             {
                 let (amounts, kinds) = objective_warehouse_fuel_infobar_amounts(export, obj);
                 stat_fuel_infobar_row(
@@ -388,15 +423,15 @@ fn objective_stats_text(
         (_, true) => format_compact!(
             "{}{}\n{}",
             lead,
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi"),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health", hide_pct),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi", hide_pct),
         ),
         (_, false) => format_compact!(
             "{}{}\n{}\n{}\n{}\n{}",
             lead,
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi"),
-            stat_infobar_row(BAR_LOOKUP[get_idx(obj.supply)], obj.supply, "Supply"),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.health)], obj.health, "Health", hide_pct),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.logi)], obj.logi, "Logi", hide_pct),
+            stat_infobar_row(BAR_LOOKUP[get_idx(obj.supply)], obj.supply, "Supply", hide_pct),
             {
                 let (amounts, kinds) = objective_warehouse_fuel_infobar_amounts(export, obj);
                 stat_fuel_infobar_row(

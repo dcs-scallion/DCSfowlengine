@@ -36,7 +36,7 @@ use dcso3::{
     pointing_towards2,
     static_object::StaticObject,
     unit::Unit,
-    warehouse::LiquidType,
+    warehouse::{LiquidType, WSType},
     weapon::WeaponFlag,
     world::{SearchVolume, World},
     LuaEnv, LuaVec2, LuaVec3, MizLua, String, Vector2, Vector3,
@@ -1074,14 +1074,12 @@ pub(super) fn spawn_airframe_types<'lua>(
     template_unit_types(spctx, idx, side, template_name)
 }
 
-fn warehouse_has_airframes(
-    lua: MizLua,
+fn hub_dcs_warehouse<'lua>(
+    lua: MizLua<'lua>,
     db: &Db,
     obj: &Objective,
-    types: &[String],
-    count: usize,
-) -> Result<bool> {
-    let wh = hub_airbase_oid(lua, db, obj.id)
+) -> Option<dcso3::warehouse::Warehouse<'lua>> {
+    hub_airbase_oid(lua, db, obj.id)
         .ok()
         .flatten()
         .and_then(|ab_oid| Airbase::get_instance(lua, &ab_oid).ok())
@@ -1092,7 +1090,17 @@ fn warehouse_has_airframes(
                     .ok()
                     .and_then(|ab| ab.get_warehouse().ok())
             })
-        });
+        })
+}
+
+fn warehouse_has_airframes(
+    lua: MizLua,
+    db: &Db,
+    obj: &Objective,
+    types: &[String],
+    count: usize,
+) -> Result<bool> {
+    let wh = hub_dcs_warehouse(lua, db, obj);
     for typ in types.iter().take(count) {
         let virtual_n = obj
             .warehouse
@@ -1109,6 +1117,258 @@ fn warehouse_has_airframes(
             }
         }
         return Ok(false);
+    }
+    Ok(true)
+}
+
+fn is_calcm_pylon_store(clsid: &str, display: &str) -> bool {
+    let typ = clsid.to_ascii_uppercase();
+    let display = display.to_ascii_uppercase();
+    if typ.contains("FUEL")
+        || typ.contains("DROP")
+        || typ.contains("CHAFF")
+        || typ.contains("FLARE")
+        || display.contains("FUEL")
+        || display.contains("DROP")
+        || display.contains("CHAFF")
+        || display.contains("FLARE")
+    {
+        return false;
+    }
+    typ.contains("KH")
+        || typ.contains("CM-")
+        || typ.contains("AGM")
+        || typ.contains("CALCM")
+        || typ.contains("ALCM")
+        || display.contains("KH")
+        || display.contains("CALCM")
+        || display.contains("ALCM")
+        || display.contains("AGM")
+}
+
+fn parse_ws_type_equipment_key(key: &str) -> Option<[i32; 4]> {
+    let inner = key.strip_prefix("wsType [")?.strip_suffix(']')?;
+    let parts: SmallVec<[i32; 4]> = inner
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    match parts.as_slice() {
+        [a, b, c, d] => Some([*a, *b, *c, *d]),
+        _ => None,
+    }
+}
+
+/// `6 x Kh-555` / `8_x_AGM_86C` → pack size; else 1.
+fn calcm_pack_size(clsid: &str, display: &str) -> u32 {
+    let u = format!("{clsid} {display}")
+        .to_ascii_uppercase()
+        .replace('_', " ");
+    let mut best = 1u32;
+    for (idx, _) in u.match_indices(" X ") {
+        let before = &u[..idx];
+        let digits: std::string::String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<std::string::String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            if n > 1 {
+                best = best.max(n);
+            }
+        }
+    }
+    best
+}
+
+fn calcm_weapon_token(clsid: &str, display: &str) -> Option<&'static str> {
+    let u = format!("{clsid} {display}").to_ascii_uppercase();
+    // Longer tokens first (KH-555 before KH-55).
+    const TOKENS: &[&str] = &[
+        "KH-555", "KH_555", "AGM-86C", "AGM_86C", "AGM-86D", "AGM_86D", "AGM-86", "AGM_86",
+        "KH-55", "KH_55", "CALCM", "ALCM",
+    ];
+    TOKENS.iter().copied().find(|t| {
+        let dash = t.replace('_', "-");
+        let under = t.replace('-', "_");
+        u.contains(t) || u.contains(dash.as_str()) || u.contains(under.as_str())
+    })
+}
+
+fn name_matches_calcm_token(name: &str, token: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    let dash = token.replace('_', "-").to_ascii_uppercase();
+    let under = token.replace('-', "_").to_ascii_uppercase();
+    let tok = token.to_ascii_uppercase();
+    u.contains(tok.as_str()) || u.contains(dash.as_str()) || u.contains(under.as_str())
+}
+
+fn warehouse_calcm_token_stock<'lua>(
+    lua: MizLua<'lua>,
+    wh: Option<&dcso3::warehouse::Warehouse<'lua>>,
+    obj: &Objective,
+    meta: Option<&FxHashMap<String, super::ephemeral::WarehouseResourceMeta>>,
+    token: &str,
+) -> u32 {
+    let mut by_quad: FxHashMap<[i32; 4], u32> = FxHashMap::default();
+    let mut unquadded = 0u32;
+    let mut bump = |q: [i32; 4], n: u32| {
+        let e = by_quad.entry(q).or_default();
+        *e = (*e).max(n);
+    };
+    let sample = |name: &str| -> u32 {
+        let virtual_n = obj
+            .warehouse
+            .equipment
+            .get(name)
+            .map(|i| i.stored)
+            .unwrap_or(0);
+        let dcs_n = wh
+            .and_then(|w| w.get_item_count(String::from(name)).ok())
+            .unwrap_or(0);
+        virtual_n.max(dcs_n)
+    };
+    if let Some(meta) = meta {
+        for (name, m) in meta {
+            if !name_matches_calcm_token(name.as_str(), token) {
+                continue;
+            }
+            let n = sample(name.as_str());
+            if let Some(q) = m.quad {
+                bump(q, n);
+                let label = format_compact!("wsType [{},{},{},{}]", q[0], q[1], q[2], q[3]);
+                bump(q, sample(label.as_str()));
+                if let (Some(w), Ok(wst)) = (wh, WSType::from_quad(lua, q)) {
+                    bump(q, w.get_item_count(wst).unwrap_or(0));
+                }
+            } else {
+                unquadded = unquadded.max(n);
+            }
+        }
+    }
+    for (name, inv) in &obj.warehouse.equipment {
+        if !name_matches_calcm_token(name.as_str(), token)
+            && parse_ws_type_equipment_key(name.as_str()).is_none()
+        {
+            continue;
+        }
+        if let Some(q) = parse_ws_type_equipment_key(name.as_str()) {
+            // wsType rows: only count when meta name for that quad matches token, or name itself matches.
+            let meta_hit = meta.is_some_and(|m| {
+                m.iter().any(|(n, meta)| {
+                    meta.quad == Some(q) && name_matches_calcm_token(n.as_str(), token)
+                })
+            });
+            if meta_hit || name_matches_calcm_token(name.as_str(), token) {
+                bump(q, inv.stored);
+                if let (Some(w), Ok(wst)) = (wh, WSType::from_quad(lua, q)) {
+                    bump(q, w.get_item_count(wst).unwrap_or(0));
+                }
+            }
+        } else if name_matches_calcm_token(name.as_str(), token) {
+            unquadded = unquadded.max(inv.stored);
+        }
+    }
+    by_quad.values().copied().sum::<u32>().saturating_add(unquadded)
+}
+
+/// CruiseMissileSpawn hub gate: enough CALCM stores for a full ME template loadout.
+fn warehouse_has_full_calcm_loadout<'lua>(
+    lua: MizLua<'lua>,
+    db: &Db,
+    spctx: &SpawnCtx<'lua>,
+    idx: &MizIndex,
+    side: Side,
+    obj: &Objective,
+    plane: &AiPlaneCfg,
+    unit_count: usize,
+) -> Result<bool> {
+    let tpl = spctx.get_template_ref(idx, GroupKind::Any, side, &plane.template)?;
+    let mut need_by_token: FxHashMap<&'static str, u32> = FxHashMap::default();
+    let mut seen_units = 0usize;
+    for unit in tpl.group.units()? {
+        if seen_units >= unit_count.max(1) {
+            break;
+        }
+        seen_units += 1;
+        let unit = unit?;
+        let Ok(payload) = unit.raw_get::<_, Table>("payload") else {
+            continue;
+        };
+        let Ok(pylons) = payload.raw_get::<_, Table>("pylons") else {
+            continue;
+        };
+        for pair in pylons.pairs::<Value, Table>() {
+            let Ok((_, pylon)) = pair else {
+                continue;
+            };
+            let Ok(clsid) = pylon
+                .raw_get::<_, String>("CLSID")
+                .or_else(|_| pylon.raw_get("clsid"))
+            else {
+                continue;
+            };
+            let display: String = pylon
+                .raw_get::<_, Table>("descriptor")
+                .and_then(|d| d.raw_get("displayName"))
+                .unwrap_or_else(|_| clsid.clone());
+            if !is_calcm_pylon_store(clsid.as_str(), display.as_str()) {
+                continue;
+            }
+            let count: u32 = pylon.raw_get("count").unwrap_or(1);
+            if count == 0 {
+                continue;
+            }
+            let Some(token) = calcm_weapon_token(clsid.as_str(), display.as_str()) else {
+                continue;
+            };
+            let need = count.saturating_mul(calcm_pack_size(clsid.as_str(), display.as_str()));
+            *need_by_token.entry(token).or_default() =
+                need_by_token.get(token).copied().unwrap_or(0).saturating_add(need);
+        }
+    }
+    if need_by_token.is_empty() {
+        return Ok(false);
+    }
+    let wh = hub_dcs_warehouse(lua, db, obj);
+    let fallback_meta = if db.ephemeral.warehouse_resource_meta.is_none() {
+        let mut out: FxHashMap<String, super::ephemeral::WarehouseResourceMeta> =
+            FxHashMap::default();
+        if let Ok(map) = dcso3::warehouse::Warehouse::get_resource_map(lua) {
+            let _ = map.for_each(|name, typ| {
+                out.insert(
+                    name,
+                    super::ephemeral::WarehouseResourceMeta {
+                        quad: typ.quad().ok(),
+                        is_aircraft: typ.category().map(|c| c.is_aircraft()).unwrap_or(false),
+                    },
+                );
+                Ok(())
+            });
+        }
+        Some(out)
+    } else {
+        None
+    };
+    let meta = db
+        .ephemeral
+        .warehouse_resource_meta
+        .as_deref()
+        .or(fallback_meta.as_ref());
+    for (token, need) in need_by_token {
+        let available = warehouse_calcm_token_stock(lua, wh.as_ref(), obj, meta, token);
+        if available < need {
+            log::info!(
+                "ai air CALCM stock gate {}: need {} {} have {}",
+                obj.name,
+                need,
+                token,
+                available
+            );
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -2523,6 +2783,8 @@ pub(super) fn select_hub_for_ai(
     plane: &AiPlaneCfg,
     unit_count: usize,
     mode: HubSelectMode,
+    // CruiseMissileSpawn only: full CALCM pylon stock before spawn/points.
+    require_full_calcm_loadout: bool,
 ) -> Result<HubPick> {
     let types = spawn_airframe_types(db, spctx, idx, side, &plane.template, unit_count)?;
     if types.is_empty() {
@@ -2553,6 +2815,13 @@ pub(super) fn select_hub_for_ai(
             }
             if !warehouse_has_fuel(lua, db, obj.id, &types)? {
                 reason.push("no fuel");
+            }
+            if require_full_calcm_loadout
+                && !warehouse_has_full_calcm_loadout(
+                    lua, db, spctx, idx, side, obj, plane, unit_count,
+                )?
+            {
+                reason.push("insufficient CALCM munitions");
             }
         }
         let slots = free_slots_at_hub(
@@ -2591,11 +2860,20 @@ pub(super) fn select_hub_for_ai(
             return finish_hub_pick(lua, db, obj.id, slots, airbase_id);
         }
         failures.push(format_compact!(
-            "{} — {}",
+            "{}: {}",
             obj.name,
             reason.join(", ")
         ));
     }
+    let detail = if failures.len() <= 3 {
+        format_compact!("{}", failures.join("; "))
+    } else {
+        format_compact!(
+            "{}; ...(+{} more)",
+            failures.iter().take(3).cloned().collect::<Vec<_>>().join("; "),
+            failures.len() - 3
+        )
+    };
     bail!(
         "no friendly base can {} {}: {}",
         match mode {
@@ -2603,7 +2881,7 @@ pub(super) fn select_hub_for_ai(
             HubSelectMode::Landing => "land",
         },
         plane.template,
-        failures.join("; ")
+        detail
     );
 }
 
@@ -6341,8 +6619,10 @@ fn mission_kind_from_template(template: &str) -> AiAirMissionKind {
         AiAirMissionKind::Awacs
     } else if t.contains("DRONE") {
         AiAirMissionKind::Drone
-    } else if t.contains("CALCM") || t.contains("ALCM") || t.contains("BOMBER") {
+    } else if t.contains("CALCM") || t.contains("ALCM") {
         AiAirMissionKind::CruiseMissileSpawn
+    } else if t.contains("BOMBER") {
+        AiAirMissionKind::PointToPoint
     } else {
         AiAirMissionKind::Unknown
     }
@@ -7953,6 +8233,7 @@ pub(super) fn issue_rtb(
                             &plane,
                             n,
                             HubSelectMode::Landing,
+                            false,
                         )?;
                         log::info!(
                             "ai air rtb {} -> hub {:?} (bingo/auto)",
@@ -7973,6 +8254,7 @@ pub(super) fn issue_rtb(
                     &plane,
                     n,
                     HubSelectMode::Landing,
+                    false,
                 )?;
                 log::info!(
                     "ai air rtb {} -> hub {:?} (bingo/auto)",

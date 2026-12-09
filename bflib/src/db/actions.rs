@@ -2132,6 +2132,8 @@ impl Db {
             let tpl = spctx.get_template_ref(idx, GroupKind::Any, side, &args.cfg.template)?;
             tpl.group.units()?.len()
         };
+        let require_full_calcm_loadout =
+            matches!(action.kind, ActionKind::CruiseMissileSpawn(_));
         let hub = ai_air::select_hub_for_ai(
             lua,
             self,
@@ -2142,6 +2144,7 @@ impl Db {
             &args.cfg,
             unit_count,
             ai_air::HubSelectMode::Spawn,
+            require_full_calcm_loadout,
         )?;
         let hub_pos = ai_air::hub_zone_pos(self, hub.oid)?;
         let slot0 = hub

@@ -49,6 +49,7 @@ pub struct Rpcs {
     _query_objectives: Proc,
     _query_objective: Proc,
     _query_campaign_state: Proc,
+    _query_web_link_gates: Proc,
     _query_perf: Proc,
     _query_briefing: Proc,
     _resolve_player_id: Proc,
@@ -508,6 +509,19 @@ impl Rpcs {
             arg: Value = Value::Null; ""
         )?;
         let _q = Arc::clone(&q);
+        let query_web_link_gates = define_rpc!(
+            publisher,
+            base.append("query-web-link-gates"),
+            "Query free-join / link gates per UCID (returns JSON)",
+            |c: RpcCall, _: Value| {
+                let (tx, rx) = oneshot::channel();
+                _q.push((AdminCommand::QueryWebLinkGates, tx));
+                Some((c, rx))
+            },
+            Some(wait.clone()),
+            arg: Value = Value::Null; ""
+        )?;
+        let _q = Arc::clone(&q);
         let query_perf = define_rpc!(
             publisher,
             base.append("query-perf"),
@@ -897,6 +911,7 @@ impl Rpcs {
             _query_objectives: query_objectives,
             _query_objective: query_objective,
             _query_campaign_state: query_campaign_state,
+            _query_web_link_gates: query_web_link_gates,
             _query_perf: query_perf,
             _query_briefing: query_briefing,
             _resolve_player_id: resolve_player_id,

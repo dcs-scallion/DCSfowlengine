@@ -269,6 +269,8 @@ pub struct Ephemeral {
     pub(super) pending_aircraft_deslot: FxHashMap<dcso3::net::SlotId, super::player::InstancedPlayer>,
     /// `life_return` already played at TryChangeSlot (player still in aircraft).
     pub(super) life_return_sound_played: FxHashSet<Ucid>,
+    /// Crate arty unpack or repair/rearm: grant `free_billable_ammo = full` on spawn cache.
+    pub(super) grant_free_billable_on_spawn: FxHashSet<GroupId>,
     /// Airframe loss: delayed destroy of dumped ED cargo `(due, ucid, wreck_x, wreck_y)`.
     pub(super) pending_airframe_loss_dynamic_cargo: Vec<(DateTime<Utc>, Ucid, f64, f64)>,
     /// Hub/crate transfer credits for sync-to (target oid + item → amount).
@@ -389,6 +391,7 @@ impl Default for Ephemeral {
             pending_deslot_weapon_fix: Vec::default(),
             pending_aircraft_deslot: FxHashMap::default(),
             life_return_sound_played: FxHashSet::default(),
+            grant_free_billable_on_spawn: FxHashSet::default(),
             pending_airframe_loss_dynamic_cargo: Vec::default(),
             sync_to_equipment_credit: FxHashMap::default(),
             sync_to_liquid_credit: FxHashMap::default(),
@@ -718,10 +721,11 @@ impl Ephemeral {
                     .map(|g| g.side)
                     .or_else(|| persisted.players.get(&pending.by).map(|p| p.side))
                     .unwrap_or(Side::Neutral);
-                let msg = format_compact!(
-                    "{player} completed repair/rearm of {}",
-                    pending.name
-                );
+                let msg = if pending.helo_rearm {
+                    format_compact!("{player} completed helo rearm of {}", pending.name)
+                } else {
+                    format_compact!("{player} completed repair/rearm of {}", pending.name)
+                };
                 self.msgs().panel_to_side(10, false, side, msg);
                 self.dirty();
             }
@@ -783,7 +787,32 @@ impl Ephemeral {
             for _ in 0..batch(slen) {
                 if let Some(gid) = self.spawnq.pop_front() {
                     let group = maybe!(persisted.groups, gid, "group")?;
+                    let cache_billable = matches!(
+                        group.origin,
+                        DeployKind::Troop { .. } | DeployKind::Deployed { .. }
+                    );
                     self.spawn_group(perf, persisted, idx, spctx, group, vec![])?;
+                    if cache_billable {
+                        if let Some(points) = self.cfg.points.as_ref() {
+                            if !points.troop_billable_ammo.is_empty() {
+                                let n = super::cargo::count_group_billable_ammo(
+                                    spctx.lua(),
+                                    persisted,
+                                    &points.troop_billable_ammo,
+                                    &gid,
+                                );
+                                let grant_free =
+                                    self.grant_free_billable_on_spawn.remove(&gid);
+                                if let Some(g) = persisted.groups.get_mut_cow(&gid) {
+                                    g.full_billable_ammo = n;
+                                    if grant_free {
+                                        g.free_billable_ammo = n;
+                                    }
+                                    self.dirty();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

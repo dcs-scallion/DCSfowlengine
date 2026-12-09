@@ -215,7 +215,7 @@ pub fn jtac_artillery_mission(lua: MizLua, arg: ArgQuad<JtId, DbGid, u8, Ucid>) 
     let ctx = unsafe { Context::get_mut() };
     match ctx
         .jtac
-        .artillery_mission(&ctx.db, lua, &arg.fst, &arg.snd, arg.trd)
+        .artillery_mission(&mut ctx.db, lua, &arg.fst, &arg.snd, arg.trd, &arg.fth)
     {
         Ok(()) => {
             let jtac = get_jtac(&ctx.jtac, &arg.fst).context("getting jtac")?;
@@ -246,7 +246,7 @@ pub fn jtac_artillery_fire_all(lua: MizLua, arg: ArgTriple<JtId, DbGid, Ucid>) -
     let ctx = unsafe { Context::get_mut() };
     match ctx
         .jtac
-        .artillery_fire_all(&ctx.db, lua, &arg.fst, &arg.snd)
+        .artillery_fire_all(&mut ctx.db, lua, &arg.fst, &arg.snd, &arg.trd)
     {
         Ok(()) => {
             let jtac = get_jtac(&ctx.jtac, &arg.fst).context("getting jtac")?;
@@ -351,7 +351,15 @@ pub fn jtac_artillery_combo_mission(lua: MizLua, arg: ArgQuad<JtId, DbGid, Vec<u
     let rounds_per_target = params.pop().unwrap();
     match ctx
         .jtac
-        .artillery_combo_mission(&ctx.db, lua, &arg.fst, &arg.snd, rounds_per_target, num_targets)
+        .artillery_combo_mission(
+            &mut ctx.db,
+            lua,
+            &arg.fst,
+            &arg.snd,
+            rounds_per_target,
+            num_targets,
+            &arg.fth,
+        )
     {
         Ok(()) => {
             let jtac = get_jtac(&ctx.jtac, &arg.fst).context("getting jtac")?;

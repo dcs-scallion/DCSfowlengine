@@ -481,11 +481,17 @@ fn json_response(data: String) -> impl warp::Reply {
     )
 }
 
-/// Filter empty / literal `"nil"` weapon names from historical stats rows.
-/// DCS leaves Lua nil on some hits; older dcso3 stringified that as `"nil"`.
-fn display_weapon<S: std::fmt::Display>(name: Option<&S>) -> Option<std::string::String> {
-    name.map(|w| w.to_string())
-        .filter(|w| !w.is_empty() && w != "nil")
+/// Filter empty / literal `"nil"`. Remaining gaps → `"Guns"`: DCS gun hits usually
+/// omit `weapon_name`; missiles are backfilled from prior Shot when possible.
+fn display_weapon(name: Option<&str>) -> std::string::String {
+    name.map(str::trim)
+        .filter(|w| !w.is_empty() && *w != "nil")
+        .unwrap_or("Guns")
+        .to_string()
+}
+
+fn kill_weapon(dead: &bfprotocols::shots::Dead, shot: &bfprotocols::shots::Shot) -> std::string::String {
+    display_weapon(dead.resolve_weapon_name(shot))
 }
 
 /// Airframe for a shot; Hit path used to omit `shooter_typ` — fall back to
@@ -1070,7 +1076,7 @@ async fn api_kills(
                 Some(s) => Some(serde_json::json!({
                     "id": public_id_opt(&db, s.shooter.ucid())?,
                     "side": format!("{:?}", s.shooter.side()),
-                    "weapon": display_weapon(s.weapon_name.as_ref()),
+                    "weapon": kill_weapon(dead, s),
                     "airframe": shot_airframe(dead, s),
                 })),
                 None => None,
@@ -1098,7 +1104,7 @@ async fn api_kills(
                 "killer": {
                     "id": db.public_id_for(&sk.by)?,
                     "side": format!("{:?}", sk.side),
-                    "weapon": display_weapon(sk.weapon_name.as_ref()),
+                    "weapon": display_weapon(sk.weapon_name.as_deref()),
                     "airframe": sk.shooter_typ,
                 },
                 "target_type": sk.target_typ,
@@ -1255,7 +1261,9 @@ async fn api_pilot_kills(
                 .max_by_key(|s| s.time)
                 .or_else(|| dead.shots.iter().filter(|s| s.hit).max_by_key(|s| s.time))
                 .or_else(|| dead.shots.last());
-            let weapon = shot.and_then(|s| display_weapon(s.weapon_name.as_ref()));
+            let weapon = shot
+                .map(|s| kill_weapon(dead, s))
+                .unwrap_or_else(|| display_weapon(None));
             let airframe = shot.and_then(|s| shot_airframe(dead, s));
             let target_type = shot.map(|s| s.target_typ.to_string());
             let victim_side = format!("{:?}", dead.victim.side());
@@ -1277,7 +1285,7 @@ async fn api_pilot_kills(
                 "victim_id": serde_json::Value::Null,
                 "victim_side": format!("{:?}", sk.owner),
                 "target_type": sk.target_typ,
-                "weapon": display_weapon(sk.weapon_name.as_ref()),
+                "weapon": display_weapon(sk.weapon_name.as_deref()),
                 "killer_airframe": sk.shooter_typ,
                 "objective": sk.objective,
                 "static_kind": format!("{:?}", sk.kind),
@@ -3284,6 +3292,50 @@ async fn api_admin_unregistered_pilots(
     inst: Inst,
 ) -> std::result::Result<impl warp::Reply, Error> {
     require_admin(session_id, db.clone()).await?;
+
+    // Live free-join counters from bflib (fail-open if mission/RPC unavailable).
+    let (free_joins_limit, joins_by_ucid) = match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        call_engine_rpc_str_for(&db, &inst, "query-web-link-gates", vec![]),
+    )
+    .await
+    {
+        Ok(Ok(json)) => match serde_json::from_str::<serde_json::Value>(&json) {
+            Ok(v) => {
+                let limit = v
+                    .get("free_joins_limit")
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as u32);
+                let mut map = std::collections::HashMap::<String, u32>::new();
+                if let Some(arr) = v.get("gates").and_then(|g| g.as_array()) {
+                    for g in arr {
+                        let Some(ucid) = g.get("ucid").and_then(|u| u.as_str()) else {
+                            continue;
+                        };
+                        let used = g
+                            .get("free_joins_used")
+                            .and_then(|u| u.as_u64())
+                            .unwrap_or(0) as u32;
+                        map.insert(ucid.to_string(), used);
+                    }
+                }
+                (limit, map)
+            }
+            Err(e) => {
+                log::warn!("admin unregistered-pilots: gates JSON parse failed: {e}");
+                (None, std::collections::HashMap::new())
+            }
+        },
+        Ok(Err(e)) => {
+            log::debug!("admin unregistered-pilots: query-web-link-gates: {}", e.0);
+            (None, std::collections::HashMap::new())
+        }
+        Err(_) => {
+            log::warn!("admin unregistered-pilots: query-web-link-gates timed out");
+            (None, std::collections::HashMap::new())
+        }
+    };
+
     let data = task::block_in_place(|| -> Result<String> {
         let linked = db.web_auth().linked_ucids()?;
         let online_ucids: std::collections::HashSet<String> =
@@ -3316,6 +3368,11 @@ async fn api_admin_unregistered_pilots(
                 continue;
             }
             let (air_kills, ground_kills, hours) = db.pilot_career_summary(&ucid)?;
+            let free_joins_used = joins_by_ucid.get(&ucid_s).copied();
+            let restricted = match (free_joins_used, free_joins_limit) {
+                (Some(used), Some(limit)) if limit > 0 => used >= limit,
+                _ => false,
+            };
             entries.push(serde_json::json!({
                 "id": db.public_id_for(&ucid)?,
                 "name": name,
@@ -3325,6 +3382,9 @@ async fn api_admin_unregistered_pilots(
                 "hours": hours,
                 "online": online_ucids.contains(&ucid_s),
                 "banned": banned_ucids.contains(&ucid_s),
+                "free_joins_used": free_joins_used,
+                "free_joins_limit": free_joins_limit,
+                "restricted": restricted,
             }));
         }
         entries.sort_by(|a, b| {

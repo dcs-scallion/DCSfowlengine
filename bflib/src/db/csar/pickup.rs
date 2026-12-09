@@ -600,6 +600,8 @@ impl Db {
             },
             units,
             tags,
+            full_billable_ammo: 0,
+            free_billable_ammo: 0,
         };
         let spawned_unit = SpawnedUnit {
             name: unit_name.clone(),

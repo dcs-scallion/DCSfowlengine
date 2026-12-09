@@ -326,6 +326,20 @@ impl ShotDb {
                 })
             })
         });
+        // DCS Hit/Kill often omits weapon_name; reuse same shooter's prior Shot name.
+        let weapon_name = Dead::usable_weapon_name(&weapon_name)
+            .map(|s| String::from(s))
+            .or_else(|| {
+                self.by_target.get(&target_oid).and_then(|shots| {
+                    shots.iter().rev().find_map(|s| {
+                        if s.shooter.unit() == shooter.unit() {
+                            Dead::usable_weapon_name(&s.weapon_name).map(|w| String::from(w))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
         self.by_target
             .entry(target_oid.clone())
             .or_default()

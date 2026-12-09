@@ -20,7 +20,7 @@
 -- DCS dxgui Window/WebViewWidget have no LuaLS stubs; calls are guarded with pcall.
 ---@diagnostic disable: undefined-field, need-check-nil
 
-local ATTRITION_COCKPIT_VERSION = "1.2.0"
+local ATTRITION_COCKPIT_VERSION = "1.2.1"
 
 local net = require('net')
 

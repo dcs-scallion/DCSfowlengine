@@ -1422,17 +1422,23 @@ impl Jtacs {
 
     pub fn artillery_mission(
         &mut self,
-        db: &Db,
+        db: &mut Db,
         lua: MizLua,
         jtid: &JtId,
         shooter: &GroupId,
         n: u8,
+        caller: &Ucid,
     ) -> Result<()> {
         let jtac = self
             .jtacs
             .iter_mut()
             .find_map(|(_, jtx)| jtx.get_mut(&jtid))
             .ok_or_else(|| anyhow!("no such jtac"))?;
+        let Some(target) = jtac.target.as_ref() else {
+            bail!("no target");
+        };
+        db.ensure_artillery_fire_range(shooter, Vector2::new(target.pos.x, target.pos.z))?;
+        db.charge_jtac_artillery_fire(lua, caller, shooter, n as u32)?;
         let adjustment = *self.artillery_adjustment.entry(*shooter).or_default();
         jtac.artillery_mission(db, lua, &adjustment, shooter, n)
     }
@@ -1460,20 +1466,25 @@ impl Jtacs {
 
     pub fn artillery_fire_all(
         &mut self,
-        db: &Db,
+        db: &mut Db,
         lua: MizLua,
         jtid: &JtId,
         shooter: &GroupId,
+        caller: &Ucid,
     ) -> Result<()> {
         let jtac = self
             .jtacs
             .iter_mut()
             .find_map(|(_, jtx)| jtx.get_mut(&jtid))
             .ok_or_else(|| anyhow!("no such jtac"))?;
-        let adjustment = *self.artillery_adjustment.entry(*shooter).or_default();
-
-        // Get total ammunition from all units in the artillery group
-        let total_ammo = {
+        let Some(target) = jtac.target.as_ref() else {
+            bail!("no target");
+        };
+        db.ensure_artillery_fire_range(shooter, Vector2::new(target.pos.x, target.pos.z))?;
+        let billable = db.count_group_billable_ammo_live(lua, shooter);
+        let total_ammo = if billable > 0 {
+            billable.min(u32::from(u8::MAX)) as u8
+        } else {
             let mut total = 0u8;
             for unit_id in db.group(shooter)?.units.into_iter() {
                 let first = Unit::get_by_name(lua, &db.unit(unit_id)?.name)?
@@ -1481,16 +1492,17 @@ impl Jtacs {
                     .first();
                 let unit_ammo = match first {
                     Ok(ammo_info) => ammo_info.count()? as u8,
-                    Err(_e) => 0, // Skip units with no ammo
+                    Err(_e) => 0,
                 };
                 total = total.saturating_add(unit_ammo);
             }
-            if total == 0 {
-                bail!("Artillery Abort: {shooter} is out of ammunition.");
-            }
             total
         };
-
+        if total_ammo == 0 {
+            bail!("Artillery Abort: {shooter} is out of ammunition.");
+        }
+        db.charge_jtac_artillery_fire(lua, caller, shooter, total_ammo as u32)?;
+        let adjustment = *self.artillery_adjustment.entry(*shooter).or_default();
         jtac.artillery_mission(db, lua, &adjustment, shooter, total_ammo)
     }
 
@@ -1500,38 +1512,104 @@ impl Jtacs {
         lua: MizLua,
         shooter: &GroupId,
     ) -> Result<dcso3::String> {
+        let billable = db.count_group_billable_ammo_live(lua, shooter);
         let group = db.group(shooter)?;
-        let mut total_ammo = 0u8;
-        
-        for unit_id in group.units.into_iter() {
-            let first = Unit::get_by_name(lua, &db.unit(unit_id)?.name)?
-                .get_ammo()?
-                .first();
-            let unit_ammo = match first {
-                Ok(ammo_info) => ammo_info.count()? as u8,
-                Err(_e) => 0, // Skip units with no ammo
+        let mut total_ammo = 0u32;
+        let mut type_sums: SmallVec<[(CompactString, CompactString, u32); 8]> = SmallVec::new();
+
+        let dcs_group = Group::get_by_name(lua, group.name.as_str())
+            .with_context(|| format_compact!("getting group {}", group.name))?;
+        for unit in dcs_group.get_units()? {
+            let Ok(unit) = unit else {
+                continue;
             };
-            total_ammo = total_ammo.saturating_add(unit_ammo);
+            if !unit.is_exist().unwrap_or(false) {
+                continue;
+            }
+            let Ok(ammo_seq) = unit.get_ammo() else {
+                continue;
+            };
+            for ammo in ammo_seq {
+                let Ok(ammo) = ammo else {
+                    continue;
+                };
+                let n = ammo.count().unwrap_or(0);
+                total_ammo = total_ammo.saturating_add(n);
+                let typ = CompactString::from(ammo.type_name().unwrap_or_default().as_str());
+                let disp = CompactString::from(ammo.display_name().unwrap_or_default().as_str());
+                if let Some(slot) = type_sums.iter_mut().find(|(t, _, _)| t.as_str() == typ.as_str())
+                {
+                    slot.2 = slot.2.saturating_add(n);
+                } else if type_sums.len() < 8 {
+                    type_sums.push((typ, disp, n));
+                }
+            }
         }
-        
-        let result = format!("Artillery Group {} has {} rounds total", shooter, total_ammo);
+
+        let types: SmallVec<[CompactString; 8]> = type_sums
+            .into_iter()
+            .map(|(typ, disp, n)| {
+                if disp.is_empty() || disp.as_str() == typ.as_str() {
+                    format_compact!("{typ}:{n}")
+                } else {
+                    format_compact!("{typ}/{disp}:{n}")
+                }
+            })
+            .collect();
+
+        let g = db.group(shooter)?;
+        let result = format!(
+            "Artillery Group {shooter}: total={total_ammo}, billable={billable}, full_cached={}, free={}, types=[{}]",
+            g.full_billable_ammo,
+            g.free_billable_ammo,
+            types.join(", ")
+        );
         Ok(result.into())
     }
 
     pub fn artillery_combo_mission(
         &mut self,
-        db: &Db,
+        db: &mut Db,
         lua: MizLua,
         jtid: &JtId,
         shooter: &GroupId,
         rounds_per_target: u8,
         num_targets: u8,
+        caller: &Ucid,
     ) -> Result<()> {
         let jtac = self
             .jtacs
             .iter_mut()
             .find_map(|(_, jtx)| jtx.get_mut(&jtid))
             .ok_or_else(|| anyhow!("no such jtac"))?;
+        if jtac.target.is_none() {
+            bail!("no target");
+        }
+        let billable = db.count_group_billable_ammo_live(lua, shooter);
+        let total_ammo = if billable > 0 {
+            billable.min(u32::from(u8::MAX)) as u8
+        } else {
+            let mut total = 0u8;
+            for unit_id in db.group(shooter)?.units.into_iter() {
+                let first = Unit::get_by_name(lua, &db.unit(unit_id)?.name)?
+                    .get_ammo()?
+                    .first();
+                let unit_ammo = match first {
+                    Ok(ammo_info) => ammo_info.count()? as u8,
+                    Err(_e) => 0,
+                };
+                total = total.saturating_add(unit_ammo);
+            }
+            total
+        };
+        let total_required = rounds_per_target.saturating_mul(num_targets);
+        if total_ammo == 0 {
+            bail!("Artillery Abort: {shooter} is out of ammunition.");
+        }
+        if total_ammo < total_required {
+            bail!("Artillery Abort: {shooter} has only {total_ammo} rounds remaining, cannot fire {total_required} rounds ({rounds_per_target} per target for {num_targets} targets).");
+        }
+        db.charge_jtac_artillery_fire(lua, caller, shooter, total_required as u32)?;
         let adjustment = *self.artillery_adjustment.entry(*shooter).or_default();
 
         jtac.artillery_combo_mission(

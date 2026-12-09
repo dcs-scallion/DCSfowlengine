@@ -1,7 +1,10 @@
 //! Attrition in-game cockpit: JTAC list + F10-parity actions (bfdb RPC).
 
 use crate::{
-    db::group::DeployKind,
+    db::{
+        actions::{ActionArgs, ActionCmd, WithGroup},
+        group::DeployKind,
+    },
     jtac::{JtId, TARGET_RADIUS_MAX_M, TARGET_RADIUS_MIN_M},
     menu::{
         jtac::{
@@ -14,6 +17,7 @@ use crate::{
         },
         ArgQuad, ArgTriple, ArgTuple,
     },
+    spawnctx::SpawnCtx,
     Context,
 };
 use crate::jtac::AdjustmentDir;
@@ -21,12 +25,13 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use bfprotocols::{
     cfg::{ActionKind, UnitTag},
     db::group::GroupId,
+    perf::Perf,
 };
 use dcso3::{coalition::Side, net::Ucid, MizLua, Vector2};
 use enumflags2::{BitFlag, BitFlags};
 use nalgebra as na;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 type StdString = std::string::String;
 
@@ -615,6 +620,52 @@ pub(crate) fn run_jtac_action(
                 },
             )?;
             Ok(format!("calcm {n}/{per}"))
+        }
+        "calcm_status" => {
+            let gid = parse_arty(&req)?;
+            {
+                let group = ctx.db.group(&gid)?;
+                let DeployKind::Action { spec, .. } = &group.origin else {
+                    bail!("{gid} is not an action group");
+                };
+                if !matches!(&spec.kind, ActionKind::CruiseMissileSpawn(_)) {
+                    bail!("{gid} is not a CALCM flight");
+                }
+            }
+            let side = ctx
+                .db
+                .player(&ucid)
+                .map(|p| p.side)
+                .ok_or_else(|| anyhow!("player not found"))?;
+            let (name, action) = ctx
+                .db
+                .ephemeral
+                .cfg
+                .actions
+                .get(&side)
+                .into_iter()
+                .flatten()
+                .find(|(_, a)| matches!(a.kind, ActionKind::Status))
+                .map(|(n, a)| (n.clone(), a.clone()))
+                .ok_or_else(|| anyhow!("status action not configured"))?;
+            let cmd = ActionCmd {
+                name,
+                action,
+                args: ActionArgs::Status(WithGroup { group: gid }),
+            };
+            let spctx = SpawnCtx::new(lua)?;
+            let perf = Arc::make_mut(&mut unsafe { Perf::get_mut() }.inner);
+            ctx.db.start_action(
+                lua,
+                perf,
+                &spctx,
+                &ctx.idx,
+                &ctx.jtac,
+                side,
+                Some(ucid),
+                cmd,
+            )?;
+            Ok("status sent".into())
         }
         "bomber" => {
             let name = match req.bomber.clone() {

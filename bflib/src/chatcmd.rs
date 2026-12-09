@@ -546,7 +546,12 @@ pub(super) fn run_action_commands(
                     ),
                 };
                 let msg = match r {
-                    Err(e) => format_compact!("could not run action {s}: {e:?}"),
+                    Err(e) => {
+                        // DCS chat blanks multiline / huge Debug dumps — keep one short line.
+                        let root = e.root_cause().to_string().replace('\n', " ");
+                        let short: CompactString = root.chars().take(200).collect();
+                        format_compact!("could not run action {s}: {short}")
+                    }
                     Ok(()) => format_compact!("action {s} started"),
                 };
                 ctx.db.ephemeral.msgs().send(MsgTyp::Chat(Some(id)), msg)

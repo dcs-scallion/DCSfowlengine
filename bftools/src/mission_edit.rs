@@ -3554,12 +3554,18 @@ fn extract_objective_coalition_stock(
 ) -> Result<ObjectiveCoalitionStock> {
     let prod = build_inventory_production_maps(inv_tpl)?;
     // OLO: full hub catalog (same as synthesize). OAB/OFO: zone+/TTD allowlist.
+    // Union `objective_defaults` so SETTINGS-Ai payload ws survive owner ME extract.
     let allow: Option<HashSet<[i32; 4]>> = if is_logistics_hub {
         None
     } else {
         match (tpl, br, vt, ttd_aircraft) {
             (Some(tpl), Some(br), Some(vt), Some(types)) if !types.is_empty() => {
-                Some(me_style_objective_zone_weapon_allowlist(side, types, tpl, br, vt)?)
+                let mut set =
+                    me_style_objective_zone_weapon_allowlist(side, types, tpl, br, vt)?;
+                if let Some(extra) = objective_weapon_allowset(defaults, objective_name, side) {
+                    set.extend(extra);
+                }
+                Some(set)
             }
             _ => objective_export_weapon_allowset(
                 defaults,
@@ -5145,6 +5151,168 @@ fn resolve_ai_stock_naval_warehouse<'a>(
     Ok(None)
 }
 
+/// SETTINGS-Ai payload ws: template pylons + bridge aircraft keys + rack/single alias family.
+fn ai_stock_airframe_payload_weapon_ws(
+    vt: &VehicleTemplates,
+    br: &weapon_bridge::WeaponBridgeMap,
+    side: Side,
+    airframe: &str,
+) -> HashSet<[i32; 4]> {
+    let mut out = vt.module_ordnance_ws_for_unit_type(br, side, airframe);
+    out.extend(vt.payload_pylon_ws_for_unit_type_exact(br, side, airframe));
+    out.extend(vt.payload_pylon_ws_for_unit_type(br, side, airframe));
+    // B-52H bridge lists 8x AGM-86C rack; BINVENTORY stocks AGM-86C single — expand aliases.
+    out = br.expand_ws_alias_family(&out);
+    out.retain(|ws| default_restore_weapon_ws(*ws) || is_inventory_cap_ordnance_ws(*ws));
+    out
+}
+
+fn weapon_template_amount_for_ws(sources: &[&Table<'static>], ws: [i32; 4]) -> Option<u32> {
+    for src in sources {
+        let Ok(weapons) = src.raw_get::<_, Table>("weapons") else {
+            continue;
+        };
+        for pair in weapons.clone().pairs::<Value, Table>() {
+            let Ok((_, w)) = pair else {
+                continue;
+            };
+            if read_weapon_ws_type(&w) != Some(ws) {
+                continue;
+            }
+            let amt = w.raw_get::<_, u32>("initialAmount").unwrap_or(0);
+            if amt > 0 {
+                return Some(amt);
+            }
+        }
+    }
+    None
+}
+
+fn weapon_export_name_from_sources(
+    sources: &[&Table<'static>],
+    ws: [i32; 4],
+) -> Option<StdString> {
+    for src in sources {
+        let Ok(weapons) = src.raw_get::<_, Table>("weapons") else {
+            continue;
+        };
+        for pair in weapons.clone().pairs::<Value, Table>() {
+            let Ok((_, w)) = pair else {
+                continue;
+            };
+            if read_weapon_ws_type(&w) != Some(ws) {
+                continue;
+            }
+            if let Some(name) = weapon_row_export_key(&w) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn warehouse_weapon_amount_for_ws(wh: &Table<'_>, ws: [i32; 4]) -> u32 {
+    let Ok(weapons) = wh.raw_get::<_, Table>("weapons") else {
+        return 0;
+    };
+    for pair in weapons.clone().pairs::<Value, Table>() {
+        let Ok((_, w)) = pair else {
+            continue;
+        };
+        if read_weapon_ws_type(&w) == Some(ws) {
+            return w.raw_get::<_, u32>("initialAmount").unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// SETTINGS-Ai airframe stock: also seed that airframe's payload munitions (TTD gate skips them on OAB).
+fn ensure_ai_airframe_payload_weapons(
+    lua: &Lua,
+    wh: &Table<'_>,
+    airframe: &str,
+    side: Side,
+    mult: u32,
+    tpl: &WarehouseTemplate,
+    vt: &VehicleTemplates,
+    br: &weapon_bridge::WeaponBridgeMap,
+) -> Result<usize> {
+    let (inv, inv_plus, def, def_plus) = match side {
+        Side::Blue => (
+            &tpl.blue_inventory,
+            tpl.blue_inventory_plus.as_ref(),
+            &tpl.blue_default,
+            Some(&tpl.blue_default_plus),
+        ),
+        Side::Red => (
+            &tpl.red_inventory,
+            tpl.red_inventory_plus.as_ref(),
+            &tpl.red_default,
+            Some(&tpl.red_default_plus),
+        ),
+        Side::Neutral => return Ok(0),
+    };
+    let catalog = coalition_positive_ordnance_ws_catalog(
+        Some(inv),
+        inv_plus,
+        Some(def),
+        def_plus,
+    )?;
+    if catalog.is_empty() {
+        return Ok(0);
+    }
+    let mut sources: Vec<&Table<'static>> = vec![inv, def];
+    if let Some(p) = inv_plus {
+        sources.push(p);
+    }
+    if let Some(p) = def_plus {
+        sources.push(p);
+    }
+    let wanted = ai_stock_airframe_payload_weapon_ws(vt, br, side, airframe);
+    let mult = mult.max(1);
+    let mut added = 0usize;
+    for ws in wanted {
+        if !catalog.contains(&ws) {
+            continue;
+        }
+        if warehouse_weapon_amount_for_ws(wh, ws) > 0 {
+            continue;
+        }
+        let Some(base_amt) = weapon_template_amount_for_ws(&sources, ws) else {
+            continue;
+        };
+        apply_zone_ws_weapon_stock(lua, wh, ws, base_amt, mult, Some(br))?;
+        if let Ok(dst_weapons) = wh.raw_get::<_, Table>("weapons") {
+            for src in &sources {
+                let Ok(sw) = src.raw_get::<_, Table>("weapons") else {
+                    continue;
+                };
+                for pair in sw.clone().pairs::<Value, Table>() {
+                    let Ok((_, w)) = pair else {
+                        continue;
+                    };
+                    if read_weapon_ws_type(&w) != Some(ws) {
+                        continue;
+                    }
+                    for dst_pair in dst_weapons.clone().pairs::<Value, Table>() {
+                        let Ok((_, dst_w)) = dst_pair else {
+                            continue;
+                        };
+                        if read_weapon_ws_type(&dst_w) == Some(ws) {
+                            copy_weapon_row_display_fields(&dst_w, &w);
+                            stamp_weapon_row_bridge_labels(&dst_w, Some(br), ws);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        added += 1;
+    }
+    Ok(added)
+}
+
 fn ensure_ai_airframe_stock(
     lua: &Lua,
     wh: &Table<'_>,
@@ -5214,6 +5382,10 @@ fn apply_settings_ai_template_stock(
     obj_dyn_allow: &[ObjectiveDynAllow],
     ship_wh_map: &HashMap<i64, (Side, String)>,
     emit: &DynamicSpawnEmit,
+    tpl: &WarehouseTemplate,
+    vt: &VehicleTemplates,
+    br: Option<&weapon_bridge::WeaponBridgeMap>,
+    mult_cfg: &WarehouseStockMultConfig,
 ) -> Result<()> {
     for spec in specs {
         for (obj_key, amount) in &spec.objectives {
@@ -5250,6 +5422,32 @@ fn apply_settings_ai_template_stock(
                     Some(resolved.wh_id),
                     emit,
                 )?;
+                if let Some(br) = br {
+                    let mult = stock_mult_for_objective(
+                        mult_cfg,
+                        allow,
+                        Some((resolved.wh_id, resolved.is_airport)),
+                    )?;
+                    let n_wpn = ensure_ai_airframe_payload_weapons(
+                        lua,
+                        &resolved.row,
+                        spec.airframe.as_str(),
+                        stock_side,
+                        mult,
+                        tpl,
+                        vt,
+                        br,
+                    )?;
+                    if n_wpn > 0 {
+                        info!(
+                            "SETTINGS-Ai-{}: {} +{} payload weapon row(s) for {}",
+                            spec.template_name.as_str(),
+                            export_name.as_str(),
+                            n_wpn,
+                            spec.airframe.as_str()
+                        );
+                    }
+                }
                 info!(
                     "SETTINGS-Ai-{}: {} +{} {} at warehouse {}",
                     spec.template_name.as_str(),
@@ -5272,6 +5470,27 @@ fn apply_settings_ai_template_stock(
                     Some(wid),
                     emit,
                 )?;
+                if let Some(br) = br {
+                    let n_wpn = ensure_ai_airframe_payload_weapons(
+                        lua,
+                        &row,
+                        spec.airframe.as_str(),
+                        side,
+                        1,
+                        tpl,
+                        vt,
+                        br,
+                    )?;
+                    if n_wpn > 0 {
+                        info!(
+                            "SETTINGS-Ai-{}: {} +{} naval payload weapon row(s) for {}",
+                            spec.template_name.as_str(),
+                            export_name.as_str(),
+                            n_wpn,
+                            spec.airframe.as_str()
+                        );
+                    }
+                }
                 info!(
                     "SETTINGS-Ai-{}: {} +{} {} at naval warehouse {}",
                     spec.template_name.as_str(),
@@ -5310,14 +5529,23 @@ fn resolve_ai_stock_naval_target(
     None
 }
 
+fn coalition_stock_has_weapon_ws(coal: &ObjectiveCoalitionStock, ws: [i32; 4]) -> bool {
+    coal.equipment.values().any(|i| i.ws_type == Some(ws))
+}
+
 fn merge_ai_template_stock_export(
     out: &mut HashMap<StdString, ObjectiveStockByCoalition>,
     ai_template_airframes: &mut HashMap<std::string::String, std::string::String>,
     specs: &[AiTemplateStockSpec],
     obj_dyn_allow: &[ObjectiveDynAllow],
     _ship_wh_map: &HashMap<i64, (Side, String)>,
-) {
+    tpl: &WarehouseTemplate,
+    vt: &VehicleTemplates,
+    br: Option<&weapon_bridge::WeaponBridgeMap>,
+    mult_cfg: &WarehouseStockMultConfig,
+) -> Result<()> {
     let mut filled = 0usize;
+    let mut filled_wpn = 0usize;
     for spec in specs {
         ai_template_airframes.insert(
             spec.template_name.as_str().into(),
@@ -5327,7 +5555,7 @@ fn merge_ai_template_stock_export(
             if *amount == 0 {
                 continue;
             }
-            let Some((_allow, export_name, stock_side)) =
+            let Some((allow, export_name, stock_side)) =
                 resolve_ai_stock_objective(obj_key.as_str(), obj_dyn_allow)
             else {
                 continue;
@@ -5343,18 +5571,73 @@ fn merge_ai_template_stock_export(
             };
             let airframe = spec.airframe.as_str().to_string();
             // Owner ME extract already has SETTINGS-Ai amounts; only fill opposite (or missing).
-            if coal.equipment.contains_key(&airframe) {
-                continue;
+            if !coal.equipment.contains_key(&airframe) {
+                coal.equipment.insert(
+                    airframe,
+                    ObjectiveStockItem {
+                        baseline: *amount,
+                        ws_type: None,
+                        production: 0,
+                    },
+                );
+                filled += 1;
             }
-            coal.equipment.insert(
-                airframe,
-                ObjectiveStockItem {
-                    baseline: *amount,
-                    ws_type: None,
-                    production: 0,
-                },
-            );
-            filled += 1;
+            let Some(br) = br else {
+                continue;
+            };
+            let (inv, inv_plus, def, def_plus) = match stock_side {
+                Side::Blue => (
+                    &tpl.blue_inventory,
+                    tpl.blue_inventory_plus.as_ref(),
+                    &tpl.blue_default,
+                    Some(&tpl.blue_default_plus),
+                ),
+                Side::Red => (
+                    &tpl.red_inventory,
+                    tpl.red_inventory_plus.as_ref(),
+                    &tpl.red_default,
+                    Some(&tpl.red_default_plus),
+                ),
+                Side::Neutral => continue,
+            };
+            let catalog = coalition_positive_ordnance_ws_catalog(
+                Some(inv),
+                inv_plus,
+                Some(def),
+                def_plus,
+            )?;
+            let mut sources: Vec<&Table<'static>> = vec![inv, def];
+            if let Some(p) = inv_plus {
+                sources.push(p);
+            }
+            if let Some(p) = def_plus {
+                sources.push(p);
+            }
+            let mult = stock_mult_for_objective(mult_cfg, allow, None)?;
+            for ws in ai_stock_airframe_payload_weapon_ws(vt, br, stock_side, spec.airframe.as_str())
+            {
+                if !catalog.contains(&ws) || coalition_stock_has_weapon_ws(coal, ws) {
+                    continue;
+                }
+                let Some(base_amt) = weapon_template_amount_for_ws(&sources, ws) else {
+                    continue;
+                };
+                let baseline = base_amt.saturating_mul(mult.max(1));
+                if baseline == 0 {
+                    continue;
+                }
+                let name = weapon_export_name_from_sources(&sources, ws)
+                    .unwrap_or_else(|| weapon_ws_type_label(ws));
+                coal.equipment.insert(
+                    name,
+                    ObjectiveStockItem {
+                        baseline,
+                        ws_type: stock_export_ws_type(ws),
+                        production: 0,
+                    },
+                );
+                filled_wpn += 1;
+            }
         }
     }
     if filled > 0 {
@@ -5362,6 +5645,94 @@ fn merge_ai_template_stock_export(
             "SETTINGS-Ai: filled {filled} missing opposite/export airframe row(s) in objective_stock"
         );
     }
+    if filled_wpn > 0 {
+        info!(
+            "SETTINGS-Ai: filled {filled_wpn} missing payload weapon row(s) in objective_stock"
+        );
+    }
+    Ok(())
+}
+
+/// Union SETTINGS-Ai airframe payload `wsType`s into per-objective weapon allowlists (OAB TTD gap).
+fn extend_objective_defaults_from_ai_template_stock(
+    defaults: &mut HashMap<StdString, bfprotocols::fowl_miz_export::ObjectiveWarehouseDefaults>,
+    specs: &[AiTemplateStockSpec],
+    obj_dyn_allow: &[ObjectiveDynAllow],
+    tpl: &WarehouseTemplate,
+    vt: &VehicleTemplates,
+    br: &weapon_bridge::WeaponBridgeMap,
+) -> Result<usize> {
+    let mut touched = 0usize;
+    for spec in specs {
+        for (obj_key, amount) in &spec.objectives {
+            if *amount == 0 {
+                continue;
+            }
+            let Some((_allow, export_name, stock_side)) =
+                resolve_ai_stock_objective(obj_key.as_str(), obj_dyn_allow)
+            else {
+                continue;
+            };
+            if matches!(stock_side, Side::Neutral) {
+                continue;
+            }
+            let (inv, inv_plus, def, def_plus) = match stock_side {
+                Side::Blue => (
+                    &tpl.blue_inventory,
+                    tpl.blue_inventory_plus.as_ref(),
+                    &tpl.blue_default,
+                    Some(&tpl.blue_default_plus),
+                ),
+                Side::Red => (
+                    &tpl.red_inventory,
+                    tpl.red_inventory_plus.as_ref(),
+                    &tpl.red_default,
+                    Some(&tpl.red_default_plus),
+                ),
+                Side::Neutral => continue,
+            };
+            let catalog = coalition_positive_ordnance_ws_catalog(
+                Some(inv),
+                inv_plus,
+                Some(def),
+                def_plus,
+            )?;
+            let wanted = ai_stock_airframe_payload_weapon_ws(
+                vt,
+                br,
+                stock_side,
+                spec.airframe.as_str(),
+            );
+            if wanted.is_empty() {
+                continue;
+            }
+            let entry = defaults.entry(export_name).or_default();
+            let list = match stock_side {
+                Side::Blue => &mut entry.blue_weapon_ws,
+                Side::Red => &mut entry.red_weapon_ws,
+                Side::Neutral => continue,
+            };
+            let before = list.len();
+            let mut set: HashSet<[i32; 4]> = list.iter().copied().collect();
+            for ws in wanted {
+                if catalog.contains(&ws) {
+                    set.insert(ws);
+                }
+            }
+            let mut v: Vec<_> = set.into_iter().collect();
+            v.sort_by_key(|w| (w[0], w[1], w[2], w[3]));
+            *list = v;
+            if list.len() > before {
+                touched += 1;
+            }
+        }
+    }
+    if touched > 0 {
+        info!(
+            "SETTINGS-Ai: extended objective_defaults weapon allowlist on {touched} objective side(s)"
+        );
+    }
+    Ok(touched)
 }
 
 struct WarehouseTemplate {
@@ -14533,6 +14904,10 @@ pub fn run(cfg: &MizCmd) -> Result<()> {
                 &obj_dyn_allow,
                 &ship_wh_map,
                 &dynamic_emit,
+                &wb.template,
+                &vehicle_templates,
+                weapon_bridge_map.as_ref(),
+                &mult_cfg,
             )
             .context("applying SETTINGS-Ai warehouse stock")?;
         }
@@ -14608,6 +14983,19 @@ pub fn run(cfg: &MizCmd) -> Result<()> {
                 )
                 .context("merging zone weapon allowlist into objective_defaults")?;
             }
+            if !ai_template_stock.is_empty() {
+                if let Some(br) = weapon_bridge_map.as_ref() {
+                    extend_objective_defaults_from_ai_template_stock(
+                        &mut fowl_from_warehouse.objective_defaults,
+                        &ai_template_stock,
+                        &obj_dyn_allow,
+                        &wb.template,
+                        &vehicle_templates,
+                        br,
+                    )
+                    .context("extending objective_defaults from SETTINGS-Ai payloads")?;
+                }
+            }
             let mut objective_stock = build_objective_stock_export(
                 lua,
                 &base,
@@ -14650,7 +15038,12 @@ pub fn run(cfg: &MizCmd) -> Result<()> {
                 &ai_template_stock,
                 &obj_dyn_allow,
                 &ship_wh_map,
-            );
+                &wb.template,
+                &vehicle_templates,
+                weapon_bridge_map.as_ref(),
+                &mult_cfg,
+            )
+            .context("merging SETTINGS-Ai stock into objective_stock export")?;
             fowl_from_warehouse.objective_stock = objective_stock;
             info!(
                 "fowl export objective_stock: written after warehouse patch ({} objectives)",

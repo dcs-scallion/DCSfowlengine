@@ -37,6 +37,9 @@ pub struct PendingRepairRespawn {
     pub due: DateTime<Utc>,
     pub by: Ucid,
     pub name: String,
+    /// Troop helo-rearm delay (vs crate repair/rearm).
+    #[serde(default)]
+    pub helo_rearm: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

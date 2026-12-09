@@ -76,7 +76,7 @@ fn unload_troops(lua: MizLua, gid: GroupId) -> Result<()> {
     let ctx = unsafe { Context::get_mut() };
     let (side, slot) = slot_for_group(lua, ctx, &gid).context("getting slot for group")?;
     match ctx.db.unload_troops(lua, &ctx.idx, &slot) {
-        Ok((tr, tgid, oid)) => {
+        Ok((tr, tgid, oid, rearm_delay)) => {
             let player = player_name(&ctx.db, &slot);
             let sub = ctx.subscribed_jtac_menus.entry(slot).or_default();
             sub.pinned.insert(JtId::Group(tgid));
@@ -84,7 +84,15 @@ fn unload_troops(lua: MizLua, gid: GroupId) -> Result<()> {
                 sub.subscribed_objectives.insert(oid);
             }
             super::jtac::init_jtac_menu_for_slot(ctx, lua, &slot)?;
-            let msg = format_compact!("{player} dropped {} troops into the field", tr.name);
+            let msg = if rearm_delay > 0 {
+                format_compact!(
+                    "{player} dropped {} troops into the field, helo rearm in progress — units will spawn in {} get clear",
+                    tr.name,
+                    crate::db::cargo::format_wait_duration(rearm_delay)
+                )
+            } else {
+                format_compact!("{player} dropped {} troops into the field", tr.name)
+            };
             ctx.db.ephemeral.msgs().panel_to_side(10, false, side, msg);
             ctx.db.play_sound_player(lua, "troop_load_unload", &slot);
         }

@@ -689,7 +689,11 @@ pub(crate) struct Group {
 struct StatCtxInner {
     sortie: Scenario,
     round: RoundId,
-    seq: DateTime<Utc>
+    seq: DateTime<Utc>,
+    // Cached unit_classification from the latest SessionStart CFG for this round.
+    // Avoids re-scanning the entire session tree (~MB of blobs) on every Kill.
+    // Invalidated on each SessionStart within the same round.
+    unit_tags_cache: fxhash::FxHashMap<Vehicle, UnitTags>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -984,6 +988,22 @@ fn txn_err(e: TransactionError<anyhow::Error>) -> anyhow::Error {
 fn format_db_err(e: &anyhow::Error) -> std::string::String {
     let mut s = format!("{e:#}");
     for cause in e.chain() {
+        if let Some(sled_err) = cause.downcast_ref::<sled::Error>() {
+            match sled_err {
+                sled::Error::Io(ioe) => {
+                    s.push_str(&format!(
+                        " [sled io kind={:?}, os={:?}, msg={:?}]",
+                        ioe.kind(),
+                        ioe.raw_os_error(),
+                        ioe.to_string()
+                    ));
+                }
+                other => {
+                    s.push_str(&format!(" [sled err={other:?}]"));
+                }
+            }
+            break;
+        }
         if let Some(ioe) = cause.downcast_ref::<std::io::Error>() {
             s.push_str(&format!(
                 " [io kind={:?}, os={:?}]",
@@ -1617,6 +1637,7 @@ impl StatsDb {
                             sortie,
                             round,
                             seq,
+                            unit_tags_cache: fxhash::FxHashMap::default(),
                         });
                     }
                 }
@@ -2040,6 +2061,7 @@ impl StatsDb {
             sortie,
             round: id,
             seq: seqnum,
+            unit_tags_cache: fxhash::FxHashMap::default(),
         });
         Ok(())
     }
@@ -2354,7 +2376,7 @@ impl StatsDb {
         Ok(())
     }
 
-    fn record_kill(&self, ctx: &mut StatCtxInner, dead: Dead) -> Result<()> {
+    fn record_kill(&self, ctx: &mut StatCtxInner, mut dead: Dead) -> Result<()> {
         // Idempotency: one real kill = one (round, victim, death-time) triple.
         // Redelivery (JSONL re-read after restart, archive replay) would otherwise
         // mint a second KillId and inflate A/A / A/G / A/S victories.
@@ -2367,8 +2389,12 @@ impl StatsDb {
             return Ok(());
         }
         let kid = KillId::new(&self.db)?;
-        self.kill_seen.insert(&dedup_key, &kid)?;
-        let kind = self.classify_kill_target(ctx.round, &dead)?;
+        // kill_seen is written only after all inserts succeed — if classify/kills.insert
+        // fails the cursor position is NOT advanced (caller logs and continues), so the
+        // event will be retried on next JSONL read and dedup will fire correctly then.
+        // DCS Hit often omits weapon_name; fill from same-shooter Shot before persist.
+        dead.backfill_weapon_names();
+        let kind = self.classify_kill_target(ctx.round, &dead, Some(ctx))?;
         match &dead.victim {
             Who::Player { ucid, .. } => {
                 self.pilots.with_pilot_and_aggregates(
@@ -2398,7 +2424,7 @@ impl StatsDb {
                     KillTarget::Ship => {
                         // A2S = airframe shooter; G2S = ground / CA / Silkworm deploy.
                         let typ = Self::resolve_shooter_typ(&dead, shot);
-                        if self.shooter_is_airframe(ctx.round, &shot.shooter, typ)? {
+                        if self.shooter_is_airframe(ctx.round, &shot.shooter, typ, Some(ctx))? {
                             self.pilots.bump_ship_kill(*ucid, ctx.round)?;
                         } else {
                             self.pilots.bump_ground_ship_kill(*ucid, ctx.round, typ)?;
@@ -2407,7 +2433,7 @@ impl StatsDb {
                     KillTarget::Ground => {
                         // A2G = airframe shooter; G2G = ground / CA / deploy.
                         let typ = Self::resolve_shooter_typ(&dead, shot);
-                        if self.shooter_is_airframe(ctx.round, &shot.shooter, typ)? {
+                        if self.shooter_is_airframe(ctx.round, &shot.shooter, typ, Some(ctx))? {
                             self.pilots.with_pilot_and_aggregates(
                                 *ucid,
                                 ctx.round,
@@ -2421,7 +2447,7 @@ impl StatsDb {
                     KillTarget::Air => {
                         // A2A = airframe shooter; G2A = ground / CA / deploy.
                         let typ = Self::resolve_shooter_typ(&dead, shot);
-                        if self.shooter_is_airframe(ctx.round, &shot.shooter, typ)? {
+                        if self.shooter_is_airframe(ctx.round, &shot.shooter, typ, Some(ctx))? {
                             self.pilots.with_pilot_and_aggregates(
                                 *ucid,
                                 ctx.round,
@@ -2442,6 +2468,8 @@ impl StatsDb {
                 sk.push(enid)
             }
         })?;
+        // Dedup committed only after all writes succeed.
+        self.kill_seen.insert(&dedup_key, &kid)?;
         Ok(())
     }
 
@@ -2451,9 +2479,8 @@ impl StatsDb {
             return Ok(());
         }
         let kid = KillId::new(&self.db)?;
-        self.static_kill_seen.insert(&dedup_key, &kid)?;
         let typ = rec.shooter_typ.as_deref();
-        if self.ucid_shooter_is_airframe(ctx.round, rec.by, typ)? {
+        if self.ucid_shooter_is_airframe(ctx.round, rec.by, typ, Some(ctx))? {
             self.pilots.with_pilot_and_aggregates(
                 rec.by,
                 ctx.round,
@@ -2466,6 +2493,8 @@ impl StatsDb {
         }
         self.static_kills
             .insert(&(rec.by, ctx.round, kid), &rec)?;
+        // Dedup committed only after all writes succeed.
+        self.static_kill_seen.insert(&dedup_key, &kid)?;
         Ok(())
     }
 
@@ -3139,7 +3168,7 @@ impl StatsDb {
         let mut agg_g2a: HashMap<(Ucid, Vehicle, RoundId), u32> = HashMap::new();
 
         for (rid, dead) in by_kid.into_values() {
-            if self.classify_kill_target(rid, &dead)? != KillTarget::Air {
+            if self.classify_kill_target(rid, &dead, None)? != KillTarget::Air {
                 continue;
             }
             let Some(shot) = self.finishing_shot(&dead) else {
@@ -3153,7 +3182,7 @@ impl StatsDb {
                 Who::AI { ucid: None, .. } => continue,
             };
             let typ = Self::resolve_shooter_typ(&dead, shot);
-            let is_a2a = self.shooter_is_airframe(rid, &shot.shooter, typ)?;
+            let is_a2a = self.shooter_is_airframe(rid, &shot.shooter, typ, None)?;
             let vehicle = typ
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
@@ -3258,7 +3287,7 @@ impl StatsDb {
                 by_kid.entry(kid).or_insert((rid, dead));
             }
             for (rid, dead) in by_kid.into_values() {
-                if self.classify_kill_target(rid, &dead)? != KillTarget::Ground {
+                if self.classify_kill_target(rid, &dead, None)? != KillTarget::Ground {
                     continue;
                 }
                 let Some(shot) = self.finishing_shot(&dead) else {
@@ -3272,7 +3301,7 @@ impl StatsDb {
                     Who::AI { ucid: None, .. } => continue,
                 };
                 let typ = Self::resolve_shooter_typ(&dead, shot);
-                let is_a2g = self.shooter_is_airframe(rid, &shot.shooter, typ)?;
+                let is_a2g = self.shooter_is_airframe(rid, &shot.shooter, typ, None)?;
                 let vehicle = typ
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
@@ -3291,7 +3320,7 @@ impl StatsDb {
             for r in self.static_kills.iter() {
                 let ((ucid, rid, _), rec) = r?;
                 let typ = rec.shooter_typ.as_deref();
-                let is_a2g = self.ucid_shooter_is_airframe(rid, ucid, typ)?;
+                let is_a2g = self.ucid_shooter_is_airframe(rid, ucid, typ, None)?;
                 let vehicle = typ
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
@@ -4071,15 +4100,20 @@ impl StatsDb {
     /// kill-streak/achievement poller) can filter on the same definition
     /// instead of guessing from the raw DCS unit-type string.
     pub(crate) fn victim_is_air(&self, round: RoundId, victim: &Who) -> Result<bool> {
-        Ok(self.classify_victim_tags(round, victim, None)?.0 == KillTarget::Air)
+        Ok(self.classify_victim_tags(round, victim, None, None)?.0 == KillTarget::Air)
     }
 
     pub(crate) fn victim_is_ship(&self, round: RoundId, victim: &Who, dead: Option<&Dead>) -> Result<bool> {
-        Ok(self.classify_victim_tags(round, victim, dead)?.0 == KillTarget::Ship)
+        Ok(self.classify_victim_tags(round, victim, dead, None)?.0 == KillTarget::Ship)
     }
 
-    fn classify_kill_target(&self, round: RoundId, dead: &Dead) -> Result<KillTarget> {
-        Ok(self.classify_victim_tags(round, &dead.victim, Some(dead))?.0)
+    fn classify_kill_target(
+        &self,
+        round: RoundId,
+        dead: &Dead,
+        ctx: Option<&StatCtxInner>,
+    ) -> Result<KillTarget> {
+        Ok(self.classify_victim_tags(round, &dead.victim, Some(dead), ctx)?.0)
     }
 
     /// Returns (kind, tags used). Same ship tags as Discord live-map Top10 A2S.
@@ -4088,6 +4122,7 @@ impl StatsDb {
         round: RoundId,
         victim: &Who,
         dead: Option<&Dead>,
+        ctx: Option<&StatCtxInner>,
     ) -> Result<(KillTarget, UnitTags)> {
         match victim {
             Who::Player { .. } => Ok((KillTarget::Air, UnitTags::default())),
@@ -4105,8 +4140,12 @@ impl StatsDb {
                             .find(|s| !s.target_typ.trim().is_empty())
                             .map(|s| s.target_typ.as_str())
                         {
-                            if let Some(cfg_tags) = self.unit_tags_from_session_cfg(round, typ)? {
-                                tags = cfg_tags;
+                            let cfg_tags = match ctx {
+                                Some(c) => self.unit_tags_from_session_cfg(c, typ)?,
+                                None => self.unit_tags_from_session_cfg_scan(round, typ)?,
+                            };
+                            if let Some(t) = cfg_tags {
+                                tags = t;
                             }
                         }
                     }
@@ -4116,7 +4155,27 @@ impl StatsDb {
         }
     }
 
-    fn unit_tags_from_session_cfg(&self, round: RoundId, typ: &str) -> Result<Option<UnitTags>> {
+    /// Fast path: look up vehicle tags from the ctx cache populated by SessionStart.
+    /// Falls back to a full session-tree scan only when cache is empty (replay / resume
+    /// before the first SessionStart of this round was seen in this run).
+    fn unit_tags_from_session_cfg(
+        &self,
+        ctx: &StatCtxInner,
+        typ: &str,
+    ) -> Result<Option<UnitTags>> {
+        if !ctx.unit_tags_cache.is_empty() {
+            return Ok(ctx.unit_tags_cache.get(&Vehicle::from(typ)).copied());
+        }
+        self.unit_tags_from_session_cfg_scan(ctx.round, typ)
+    }
+
+    /// Scan the session tree for the latest unit_classification entry for `typ`.
+    /// Used by query paths (no live ctx) and as fallback before first SessionStart.
+    fn unit_tags_from_session_cfg_scan(
+        &self,
+        round: RoundId,
+        typ: &str,
+    ) -> Result<Option<UnitTags>> {
         let mut best: Option<(DateTime<Utc>, UnitTags)> = None;
         for r in self.session.scan_prefix(&round)? {
             let ((_, ts), session) = r?;
@@ -4167,9 +4226,14 @@ impl StatsDb {
         round: RoundId,
         shooter: &Who,
         shooter_typ: Option<&str>,
+        ctx: Option<&StatCtxInner>,
     ) -> Result<bool> {
         if let Some(typ) = shooter_typ.map(str::trim).filter(|t| !t.is_empty()) {
-            if let Some(tags) = self.unit_tags_from_session_cfg(round, typ)? {
+            let tags = match ctx {
+                Some(c) => self.unit_tags_from_session_cfg(c, typ)?,
+                None => self.unit_tags_from_session_cfg_scan(round, typ)?,
+            };
+            if let Some(tags) = tags {
                 return Ok(Self::tags_are_airframe(&tags));
             }
         }
@@ -4179,9 +4243,11 @@ impl StatsDb {
                     if !unit.tags.is_empty() {
                         return Ok(Self::tags_are_airframe(&unit.tags));
                     }
-                    if let Some(tags) =
-                        self.unit_tags_from_session_cfg(round, &unit.typ.to_string())?
-                    {
+                    let tags = match ctx {
+                        Some(c) => self.unit_tags_from_session_cfg(c, &unit.typ.to_string())?,
+                        None => self.unit_tags_from_session_cfg_scan(round, &unit.typ.to_string())?,
+                    };
+                    if let Some(tags) = tags {
                         return Ok(Self::tags_are_airframe(&tags));
                     }
                 }
@@ -4201,9 +4267,14 @@ impl StatsDb {
         round: RoundId,
         _ucid: Ucid,
         shooter_typ: Option<&str>,
+        ctx: Option<&StatCtxInner>,
     ) -> Result<bool> {
         if let Some(typ) = shooter_typ.map(str::trim).filter(|t| !t.is_empty()) {
-            if let Some(tags) = self.unit_tags_from_session_cfg(round, typ)? {
+            let tags = match ctx {
+                Some(c) => self.unit_tags_from_session_cfg(c, typ)?,
+                None => self.unit_tags_from_session_cfg_scan(round, typ)?,
+            };
+            if let Some(tags) = tags {
                 return Ok(Self::tags_are_airframe(&tags));
             }
         }
@@ -4338,6 +4409,7 @@ impl StatsDb {
                                     sortie,
                                     round,
                                     seq,
+                                    unit_tags_cache: fxhash::FxHashMap::default(),
                                 });
                             }
                             None => {
@@ -4373,6 +4445,9 @@ impl StatsDb {
                         end: None,
                     },
                 )?;
+                // Rebuild the per-round unit_classification cache from the new CFG
+                // so Kill/StaticKill processing never has to scan the full session tree.
+                ctx.unit_tags_cache = cfg.unit_classification.clone();
                 // Fresh DCS session — clear connected left from abrupt shutdowns
                 // (no Disconnect). Bootstrap Connect stats follow SessionStart.
                 self.clear_round_online_presence(ctx.round, "SessionStart")?;

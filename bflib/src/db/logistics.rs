@@ -2602,38 +2602,6 @@ pub(super) fn opr_feed_hub(persisted: &Persisted, opr: &Objective) -> Option<Obj
         .or_else(|| nearest_logistics_hub(persisted, opr.owner, opr.zone.pos()))
 }
 
-fn hub_production_from_active_oprs(
-    persisted: &Persisted,
-    cfg: &bfprotocols::cfg::Cfg,
-    hub_id: ObjectiveId,
-) -> u8 {
-    let Some(hub) = persisted.objectives.get(&hub_id) else {
-        return 0;
-    };
-    let mut weighted: u32 = 0;
-    let mut cap_sum: u32 = 0;
-    for (_, opr) in persisted.objectives.into_iter() {
-        if !matches!(opr.kind, ObjectiveKind::Production) {
-            continue;
-        }
-        if opr_feed_hub(persisted, opr) != Some(hub_id) {
-            continue;
-        }
-        if !production_feed_line_active(cfg, opr, hub) {
-            continue;
-        }
-        let capacity = opr.production_capacity.max(1);
-        weighted = weighted.saturating_add(u32::from(opr.production) * u32::from(capacity));
-        cap_sum = cap_sum.saturating_add(u32::from(capacity));
-    }
-    if cap_sum == 0 {
-        return 0;
-    }
-    let denom = cap_sum.max(1) as u64;
-    let numer = weighted as u64;
-    ((numer + denom - 1) / denom).min(100) as u8
-}
-
 /// F10 OLO Production: factory damage (OPR `production` %) and threatened feed cuts vs full assigned capacity.
 fn hub_production_display_from_opr_feeds(
     persisted: &Persisted,
@@ -2742,7 +2710,7 @@ fn log_opr_threat_hub_production(
     );
 }
 
-pub(super) fn effective_hub_production(
+pub(crate) fn effective_hub_production(
     cfg: &bfprotocols::cfg::Cfg,
     persisted: &Persisted,
     hub: &Objective,
@@ -2838,7 +2806,8 @@ pub(crate) fn refresh_virtual_resupply_threat_markups(
 }
 
 impl Db {
-    /// Recompute every OLO `production` from non-threatened OPR feeds (flagged virtual resupply).
+    /// Recompute every OLO `production` for F10/Discord/dashboard display
+    /// (factory damage + threatened feed cuts vs full assigned OPR capacity).
     pub(crate) fn recompute_all_logistics_hub_production_from_opr_feeds(&mut self) -> Result<()> {
         if !virtual_resupply_threatened_without_deliveries(&self.ephemeral.cfg) {
             return Ok(());
@@ -2850,12 +2819,40 @@ impl Db {
                 if virtual_resupply_threatened_blocks(cfg, hub_ref) {
                     0
                 } else {
-                    hub_production_from_active_oprs(&self.persisted, cfg, *hid)
+                    hub_production_display_from_opr_feeds(&self.persisted, cfg, *hid)
                 }
             };
             objective_mut!(self, hid)?.production = new_prod;
         }
+        self.publish_logistics_hub_production_stats();
         Ok(())
+    }
+
+    /// Push OLO Production % to bfdb (same value as Discord / F10 `effective_hub_production`).
+    pub(super) fn publish_logistics_hub_production_stats(&mut self) {
+        let hubs: Vec<ObjectiveId> = self.persisted.logistics_hubs.into_iter().copied().collect();
+        for hid in hubs {
+            let (production, health, logi, threatened, last_change) = {
+                let Some(obj) = self.persisted.objectives.get(&hid) else {
+                    continue;
+                };
+                (
+                    effective_hub_production(&self.ephemeral.cfg, &self.persisted, obj),
+                    obj.health,
+                    obj.logi,
+                    obj.threatened,
+                    obj.last_change_ts,
+                )
+            };
+            self.ephemeral.stat(Stat::ObjectiveHealth {
+                id: hid,
+                last_change,
+                health,
+                logi,
+                production: Some(production),
+                threatened: Some(threatened),
+            });
+        }
     }
 
     /// Recompute OLO `production` from non-threatened OPR feeds and refresh F10 stats.
@@ -3047,7 +3044,8 @@ impl Db {
                 if virtual_resupply_threatened_blocks(cfg, hub_ref) {
                     0
                 } else {
-                    hub_production_from_active_oprs(&self.persisted, cfg, hid)
+                    // Same formula as F10/Discord display (include destroyed OPR capacity).
+                    hub_production_display_from_opr_feeds(&self.persisted, cfg, hid)
                 }
             } else if let Some((weighted, cap_sum)) = sums.get(&hid).copied() {
                 let denom = cap_sum.max(1) as u64;
@@ -3058,6 +3056,7 @@ impl Db {
             };
             objective_mut!(self, hid)?.production = new_prod;
         }
+        self.publish_logistics_hub_production_stats();
         Ok(())
     }
 

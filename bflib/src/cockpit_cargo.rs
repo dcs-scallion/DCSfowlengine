@@ -707,7 +707,7 @@ pub(crate) fn run_cargo_action(
             }
         }
         "troop_unload" => match ctx.db.unload_troops(lua, &ctx.idx, &slot) {
-            Ok((tr, tgid, oid)) => {
+            Ok((tr, tgid, oid, rearm_delay)) => {
                 let player = player_name(ctx, &slot);
                 let sub = ctx.subscribed_jtac_menus.entry(slot).or_default();
                 sub.pinned.insert(JtId::Group(tgid));
@@ -715,7 +715,15 @@ pub(crate) fn run_cargo_action(
                     sub.subscribed_objectives.insert(oid);
                 }
                 init_jtac_menu_for_slot(ctx, lua, &slot)?;
-                let msg = format!("{player} dropped {} troops into the field", tr.name);
+                let msg = if rearm_delay > 0 {
+                    format!(
+                        "{player} dropped {} troops into the field, helo rearm in progress — units will spawn in {} get clear",
+                        tr.name,
+                        crate::db::cargo::format_wait_duration(rearm_delay)
+                    )
+                } else {
+                    format!("{player} dropped {} troops into the field", tr.name)
+                };
                 ctx.db
                     .ephemeral
                     .msgs()

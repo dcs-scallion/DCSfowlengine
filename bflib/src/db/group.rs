@@ -242,6 +242,12 @@ pub struct SpawnedGroup {
     pub origin: DeployKind,
     pub units: SetS<UnitId>,
     pub tags: UnitTags,
+    /// Allowlist ammo sum cached after spawn (JTAC / helo-rearm baseline).
+    #[serde(default)]
+    pub full_billable_ammo: u32,
+    /// Remaining prepaid billable rounds (crate unpack/repair, or troop first deploy / helo rearm).
+    #[serde(default)]
+    pub free_billable_ammo: u32,
 }
 
 impl Db {
@@ -1026,6 +1032,8 @@ impl Db {
             },
             units: SetS::new(),
             tags: UnitTags(BitFlags::empty()),
+            full_billable_ammo: 0,
+            free_billable_ammo: 0,
         };
         for unit in template.group.units()?.into_iter() {
             let unit = unit?;
@@ -1476,6 +1484,8 @@ impl Db {
             class,
             units: SetS::from_iter([uid]),
             tags,
+            full_billable_ammo: 0,
+            free_billable_ammo: 0,
         };
         self.persisted.units.insert_cow(uid, spawned_unit);
         self.persisted.units_by_name.insert_cow(unit_name, uid);
@@ -3148,37 +3158,39 @@ impl Db {
         let calcm = self
             .actions()
             .filter_map(|group| {
-                if group.tags.contains(UnitTag::CALCM) && group.side == side {
-                    let center = self.group_center(&group.id).ok()?;
-                    if na::distance_squared(
-                        &pos.into(),
-                        &na::Point2::new(center.x, center.y),
-                    ) <= range2
-                    {
-                        let mut unit: Option<Unit> = None;
-                        let mut ammo = 0;
-                        if let Some(uid) = group.units.into_iter().next() {
-                            if let Some(id) = self.ephemeral.object_id_by_uid.get(&uid) {
-                                let instance = match unit.take() {
-                                    Some(unit) => unit.change_instance(id),
-                                    None => Unit::get_instance(lua, id),
-                                };
-                                if let Ok(inst) = instance {
-                                    ammo = ai_air::unit_calcm_missile_count(lua, &inst)
-                                        .unwrap_or(0)
-                                        .try_into()
-                                        .unwrap_or(0);
-                                }
-                            }
-                        }
-
-                        Some((group.id, ammo))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                // Same airframe can be Bomber or CALCM (B-52H / Tu-95MS); tag alone is wrong.
+                if group.side != side {
+                    return None;
                 }
+                let DeployKind::Action { spec, .. } = &group.origin else {
+                    return None;
+                };
+                if !matches!(&spec.kind, ActionKind::CruiseMissileSpawn(_)) {
+                    return None;
+                }
+                let center = self.group_center(&group.id).ok()?;
+                if na::distance_squared(&pos.into(), &na::Point2::new(center.x, center.y))
+                    > range2
+                {
+                    return None;
+                }
+                let mut unit: Option<Unit> = None;
+                let mut ammo = 0;
+                if let Some(uid) = group.units.into_iter().next() {
+                    if let Some(id) = self.ephemeral.object_id_by_uid.get(&uid) {
+                        let instance = match unit.take() {
+                            Some(unit) => unit.change_instance(id),
+                            None => Unit::get_instance(lua, id),
+                        };
+                        if let Ok(inst) = instance {
+                            ammo = ai_air::unit_calcm_missile_count(lua, &inst)
+                                .unwrap_or(0)
+                                .try_into()
+                                .unwrap_or(0);
+                        }
+                    }
+                }
+                Some((group.id, ammo))
             })
             .collect::<SmallVec<[(GroupId, i32); 8]>>();
         calcm

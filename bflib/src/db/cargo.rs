@@ -16,10 +16,10 @@ for more details.
 
 use super::{Db, ephemeral::DeployableIndex, group::SpawnedGroup, objective::Objective};
 use super::campaign_stats::{deployable_invest_bucket, InvestBucket};
-use super::persisted::PendingRepairRespawn;
+use super::persisted::{PendingRepairRespawn, Persisted};
 use crate::{
     db::group::DeployKind,
-    group, maybe, objective, objective_mut,
+    group, group_mut, maybe, objective, objective_mut,
     spawnctx::{SpawnCtx, SpawnLoc},
     unit, unit_mut,
 };
@@ -38,6 +38,7 @@ use dcso3::{
     LuaVec2, MizLua, Position3, String, Vector2, azumith2d, azumith2d_to, azumith3d, centroid2d,
     coalition::{Side, Static},
     env::miz::MizIndex,
+    group::Group as DcsGroup,
     land::Land,
     net::{SlotId, Ucid},
     object::{DcsObject, DcsOid},
@@ -50,11 +51,84 @@ use enumflags2::BitFlags;
 use fxhash::{FxHashMap, FxHashSet};
 use log::{debug, info, warn};
 use serde_derive::{Deserialize, Serialize};
+use smallvec::{SmallVec, smallvec};
 
 /// DCS CargoBayGates ramp/door draw arg (CH-47 / Mi-8 / Mi-24 / C-130).
 const CARGO_BAY_DOOR_ARG: i32 = 86;
 /// Hang/Open are ~0.55–1.0; closed is 0.
 const CARGO_BAY_READY_MIN: f64 = 0.5;
+
+/// Points for `amount` of `full` billable rounds at unit `cost` (exact f32 → round).
+pub(crate) fn round_ammo_points_charge(cost: u32, amount: u32, full: u32) -> i32 {
+    if cost == 0 || amount == 0 || full == 0 {
+        return 0;
+    }
+    ((amount as f32) * (cost as f32) / (full as f32)).round() as i32
+}
+
+/// Billable match on `typeName` only (exact or `weapons.shells.<key>`).
+fn ammo_typename_in_allowlist(type_name: &str, allow: &FxHashSet<String>) -> bool {
+    allow.iter().any(|a| {
+        let a = a.as_str();
+        type_name == a || type_name.ends_with(format_compact!(".{a}").as_str())
+    })
+}
+
+pub(crate) fn count_group_billable_ammo(
+    lua: MizLua,
+    persisted: &Persisted,
+    allow: &FxHashSet<String>,
+    gid: &GroupId,
+) -> u32 {
+    if allow.is_empty() {
+        return 0;
+    }
+    let Some(group) = persisted.groups.get(gid) else {
+        return 0;
+    };
+    let Ok(dcs_group) = DcsGroup::get_by_name(lua, group.name.as_str()) else {
+        warn!("billable ammo: group {} not found in world", group.name);
+        return 0;
+    };
+    let Ok(units) = dcs_group.get_units() else {
+        return 0;
+    };
+    let mut total = 0u32;
+    let mut seen: SmallVec<[CompactString; 8]> = SmallVec::new();
+    for unit in units {
+        let Ok(unit) = unit else {
+            continue;
+        };
+        if !unit.is_exist().unwrap_or(false) {
+            continue;
+        }
+        let Ok(ammo_seq) = unit.get_ammo() else {
+            continue;
+        };
+        for ammo in ammo_seq {
+            let Ok(ammo) = ammo else {
+                continue;
+            };
+            let Ok(typ) = ammo.type_name() else {
+                continue;
+            };
+            let n = ammo.count().unwrap_or(0);
+            if seen.len() < 8 && !seen.iter().any(|s| s.as_str() == typ.as_str()) {
+                seen.push(format_compact!("{typ}x{n}"));
+            }
+            if ammo_typename_in_allowlist(typ.as_str(), allow) {
+                total = total.saturating_add(n);
+            }
+        }
+    }
+    if total == 0 && !seen.is_empty() {
+        warn!(
+            "billable ammo: gid={gid:?} matched 0; seen getAmmo types [{}]",
+            seen.join(", ")
+        );
+    }
+    total
+}
 
 fn type_requires_cargo_bay_door(type_name: &str) -> bool {
     matches!(
@@ -175,7 +249,6 @@ fn fowl_crate_at_ed_f8_rear_unload(lua: MizLua, ac: &Unit, crate_name: &str) -> 
     (dx * fwd_x + dz * fwd_z) / mag < 0.0
 }
 
-use smallvec::{SmallVec, smallvec};
 use std::{cmp::max, fmt, sync::Arc};
 
 #[derive(Debug, Clone, Copy)]
@@ -208,7 +281,7 @@ pub enum Oldest {
     Objective(ObjectiveId),
 }
 
-fn format_wait_duration(secs: u32) -> CompactString {
+pub(crate) fn format_wait_duration(secs: u32) -> CompactString {
     if secs < 60 {
         if secs == 1 {
             format_compact!("1 second")
@@ -277,6 +350,12 @@ pub struct InternalTroop {
     pub origin: Option<ObjectiveId>,
     pub cost_fraction: f32,
     pub troop: Troop,
+    /// Group baseline allowlist ammo at extract (0 = none / legacy).
+    #[serde(default)]
+    pub full_billable_ammo: u32,
+    /// Allowlist ammo remaining when extracted.
+    #[serde(default)]
+    pub extracted_billable_ammo: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2829,6 +2908,7 @@ impl Db {
                                     None,
                                     None,
                                 )?;
+                                self.ephemeral.grant_free_billable_on_spawn.insert(gid);
                                 for cr in have.values().flat_map(|c| c.iter()) {
                                     self.delete_group(&cr.group)?
                                 }
@@ -2897,6 +2977,13 @@ impl Db {
                     for cr in &have {
                         self.delete_group(&cr.group)?
                     }
+                    {
+                        let g = group_mut!(self, gid)?;
+                        g.full_billable_ammo = 0;
+                        g.free_billable_ammo = 0;
+                    }
+                    // Rearm crate already paid for a full magazine — grant free on respawn.
+                    self.ephemeral.grant_free_billable_on_spawn.insert(gid);
                     let delay_secs = spec.repair_rearm_delay_secs;
                     if delay_secs == 0 {
                         self.ephemeral.push_spawn(gid);
@@ -2908,6 +2995,7 @@ impl Db {
                                 due: at,
                                 by: st.ucid,
                                 name: dep.clone(),
+                                helo_rearm: false,
                             },
                         );
                         self.ephemeral.delayspawnq.entry(at).or_default().push(gid);
@@ -3280,6 +3368,8 @@ impl Db {
             origin: Some(origin),
             cost_fraction,
             troop: troop_cfg.clone(),
+            full_billable_ammo: 0,
+            extracted_billable_ammo: 0,
         });
         Trigger::singleton(lua)?
             .action()?
@@ -3287,12 +3377,14 @@ impl Db {
         Ok((troop_cfg, origin))
     }
 
+    /// Returns `(troop, gid, nearby_oid, helo_rearm_delay_secs)`.
+    /// Delay is non-zero only when billable ammo was refilled on this unload.
     pub fn unload_troops(
         &mut self,
         lua: MizLua,
         idx: &MizIndex,
         slot: &SlotId,
-    ) -> Result<(Troop, GroupId, Option<ObjectiveId>)> {
+    ) -> Result<(Troop, GroupId, Option<ObjectiveId>, u32)> {
         let cargo = self.ephemeral.cargo.get(slot);
         if cargo.map(|c| c.troops.is_empty()).unwrap_or(true) {
             bail!("no troops onboard")
@@ -3323,6 +3415,33 @@ impl Db {
         }
         let cargo = self.ephemeral.cargo.get(slot).unwrap();
         let it = cargo.troops.last().unwrap();
+        let ucid = self
+            .ephemeral
+            .player_in_slot(slot)
+            .cloned()
+            .ok_or_else(|| anyhow!("can't find player in slot {slot:?}"))?;
+        let fresh_from_hub =
+            it.full_billable_ammo == 0 && it.extracted_billable_ammo == 0;
+        let refilled = it
+            .full_billable_ammo
+            .saturating_sub(it.extracted_billable_ammo);
+        let is_rearm = refilled > 0;
+        let rearm_charge =
+            round_ammo_points_charge(it.troop.cost, refilled, it.full_billable_ammo);
+        let rearm_delay = if is_rearm {
+            it.troop.helo_rearm_delay_secs
+        } else {
+            0
+        };
+        if rearm_charge > 0 {
+            let points = maybe!(self.persisted.players, &ucid, "player")?.points;
+            if points < rearm_charge {
+                bail!(
+                    "helo rearm of {} costs {rearm_charge} points, you have {points}",
+                    it.troop.name
+                );
+            }
+        }
         let (n, oldest) = self.number_troops_deployed(side, it.troop.name.as_str())?;
         let to_delete = if n < it.troop.limit as usize {
             None
@@ -3397,6 +3516,11 @@ impl Db {
         if let Some(gid) = to_delete {
             self.delete_group(&gid)?
         }
+        let spawn_at = if rearm_delay > 0 {
+            Some(Utc::now() + chrono::Duration::seconds(rearm_delay as i64))
+        } else {
+            None
+        };
         match self.add_and_queue_group(
             &spctx,
             idx,
@@ -3405,18 +3529,42 @@ impl Db {
             &*it.troop.template,
             dk,
             BitFlags::empty(),
-            None,
+            spawn_at,
             None,
             None,
         ) {
             Ok(gid) => {
+                if fresh_from_hub || is_rearm {
+                    self.ephemeral.grant_free_billable_on_spawn.insert(gid);
+                }
+                if let Some(at) = spawn_at {
+                    self.persisted.pending_repair_respawn.insert_cow(
+                        gid,
+                        PendingRepairRespawn {
+                            due: at,
+                            by: ucid,
+                            name: it.troop.name.clone(),
+                            helo_rearm: true,
+                        },
+                    );
+                }
+                if rearm_charge > 0 {
+                    self.adjust_points(
+                        &ucid,
+                        -rearm_charge,
+                        &format_compact!("for {} helo rearm", it.troop.name),
+                    );
+                }
                 self.ephemeral.stat(Stat::DeployTroop {
                     gid,
                     troop: it.troop.name.clone(),
                     by: it.player,
                 });
-                self.try_start_csar_capture(lua, gid, side, point);
-                Ok((it.troop, gid, oid))
+                if rearm_delay == 0 {
+                    self.try_start_csar_capture(lua, gid, side, point);
+                }
+                self.ephemeral.dirty();
+                Ok((it.troop, gid, oid, rearm_delay))
             }
             Err(e) => {
                 self.ephemeral.cargo.get_mut(slot).unwrap().troops.push(it);
@@ -3470,21 +3618,14 @@ impl Db {
         let (cargo_capacity, side, unit_name) = self.unit_cargo_cfg(slot)?;
         let pos = self.ephemeral.slot_instance_pos(lua, slot)?;
         let point = Vector2::new(pos.p.x, pos.p.z);
-        let (gid, it) = {
+        let gid = {
             let max_dist = (self.ephemeral.cfg.crate_load_distance as f64).powi(2);
             self.persisted
                 .troops
                 .into_iter()
                 .filter_map(|gid| self.persisted.groups.get(gid).map(|g| (*gid, g)))
                 .find_map(|(gid, g)| {
-                    if let DeployKind::Troop {
-                        spec,
-                        player,
-                        origin,
-                        cost_fraction,
-                        ..
-                    } = &g.origin
-                    {
+                    if let DeployKind::Troop { .. } = &g.origin {
                         if g.side == side {
                             let in_range = g
                                 .units
@@ -3499,15 +3640,7 @@ impl Db {
                                     na::distance_squared(&upos.into(), &point.into()) <= max_dist
                                 });
                             if in_range {
-                                return Some((
-                                    gid,
-                                    InternalTroop {
-                                        player: *player,
-                                        origin: *origin,
-                                        cost_fraction: *cost_fraction,
-                                        troop: spec.clone(),
-                                    },
-                                ));
+                                return Some(gid);
                             }
                         }
                     }
@@ -3529,6 +3662,29 @@ impl Db {
         } {
             bail!("you already have a full load onboard")
         }
+        let full_billable = self.ensure_full_billable_ammo(lua, &gid)?;
+        let extracted_billable = self.count_group_billable_ammo_live(lua, &gid);
+        let it = {
+            let g = group!(self, gid)?;
+            let DeployKind::Troop {
+                spec,
+                player,
+                origin,
+                cost_fraction,
+                ..
+            } = &g.origin
+            else {
+                bail!("extracted group is not a troop")
+            };
+            InternalTroop {
+                player: *player,
+                origin: *origin,
+                cost_fraction: *cost_fraction,
+                troop: spec.clone(),
+                full_billable_ammo: full_billable,
+                extracted_billable_ammo: extracted_billable,
+            }
+        };
         let cargo = self.ephemeral.cargo.entry(slot.clone()).or_default();
         let troop_cfg = it.troop.clone();
         cargo.troops.push(it);
@@ -3537,5 +3693,88 @@ impl Db {
             .set_unit_internal_cargo(unit_name, cargo.weight() as i64)?;
         self.delete_group(&gid)?;
         Ok(troop_cfg)
+    }
+
+    pub(crate) fn count_group_billable_ammo_live(&self, lua: MizLua, gid: &GroupId) -> u32 {
+        let Some(points) = self.ephemeral.cfg.points.as_ref() else {
+            return 0;
+        };
+        count_group_billable_ammo(lua, &self.persisted, &points.troop_billable_ammo, gid)
+    }
+
+    pub(crate) fn ensure_full_billable_ammo(
+        &mut self,
+        lua: MizLua,
+        gid: &GroupId,
+    ) -> Result<u32> {
+        let current = self.count_group_billable_ammo_live(lua, gid);
+        let group = group_mut!(self, gid)?;
+        let troop = matches!(group.origin, DeployKind::Troop { .. });
+        // Raise on first sample / rearm / corrected match. Shrink only absurd
+        // pre-fix MG-scale troop caches (mortar/RPG full is << 200).
+        if current > group.full_billable_ammo
+            || (troop
+                && group.full_billable_ammo > 200
+                && current > 0
+                && current < group.full_billable_ammo)
+        {
+            group.full_billable_ammo = current;
+            self.ephemeral.dirty();
+        }
+        Ok(group.full_billable_ammo)
+    }
+
+    /// Troop: full `cost`. Crate Deployed: half `cost` (aligned with repair/rearm crate).
+    pub(crate) fn group_arty_fire_cost_basis(&self, gid: &GroupId) -> Result<u32> {
+        Ok(match &group!(self, gid)?.origin {
+            DeployKind::Troop { spec, .. } => spec.cost,
+            DeployKind::Deployed { spec, .. } => spec.cost / 2,
+            _ => 0,
+        })
+    }
+
+    /// Charge JTAC caller for `ordered` rounds (capped to current billable ammo).
+    pub fn charge_jtac_artillery_fire(
+        &mut self,
+        lua: MizLua,
+        caller: &Ucid,
+        gid: &GroupId,
+        ordered: u32,
+    ) -> Result<()> {
+        let cost = self.group_arty_fire_cost_basis(gid)?;
+        let full = self.ensure_full_billable_ammo(lua, gid)?;
+        if cost == 0 || full == 0 || ordered == 0 {
+            info!(
+                "jtac arty charge skip gid={gid:?} cost={cost} full={full} ordered={ordered}"
+            );
+            return Ok(());
+        }
+        let current = self.count_group_billable_ammo_live(lua, gid);
+        let fired = ordered.min(current);
+        let free_avail = group!(self, gid)?.free_billable_ammo;
+        let free_used = fired.min(free_avail);
+        let paid_fired = fired.saturating_sub(free_used);
+        if free_used > 0 {
+            let g = group_mut!(self, gid)?;
+            g.free_billable_ammo = g.free_billable_ammo.saturating_sub(free_used);
+            self.ephemeral.dirty();
+        }
+        let charge = round_ammo_points_charge(cost, paid_fired, full);
+        if charge <= 0 {
+            info!(
+                "jtac arty charge 0 gid={gid:?} cost={cost} full={full} current={current} ordered={ordered} free_used={free_used}"
+            );
+            return Ok(());
+        }
+        let points = maybe!(self.persisted.players, caller, "player")?.points;
+        if points < charge {
+            bail!("artillery fire costs {charge} points, you have {points}");
+        }
+        self.adjust_points(
+            caller,
+            -charge,
+            &format_compact!("for JTAC artillery fire ({paid_fired} rnd)"),
+        );
+        Ok(())
     }
 }

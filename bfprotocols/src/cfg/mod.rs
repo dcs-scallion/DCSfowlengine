@@ -599,6 +599,10 @@ pub struct Troop {
     /// How many points does this troop cost
     #[serde(default)]
     pub cost: u32,
+    /// Delay (seconds) before troops appear after a helo unload that refills billable ammo.
+    /// `0` = spawn immediately (default). Same idea as deployable `repair_rearm_delay_secs`.
+    #[serde(default)]
+    pub helo_rearm_delay_secs: u32,
     /// Can laser designate and scout
     pub jtac: Option<DeployableJtac>,
     /// Mortar / troop artillery fire envelope for JTAC missions.
@@ -1035,6 +1039,10 @@ pub struct PointsCfg {
     /// not cover all weapons, and the default is zero.
     #[serde(default)]
     pub weapon_cost: FxHashMap<String, u32>,
+    /// DCS `Ammo.desc.typeName` values billed for troop helo-rearm and JTAC arty
+    /// (mortar / RPG / MANPAD). Small-arms types omitted so they do not dilute cost.
+    #[serde(default)]
+    pub troop_billable_ammo: FxHashSet<String>,
     /// Points to the rescuer for delivering a same-coalition downed pilot.
     #[serde(default)]
     pub csar_delivery_coalition_pilot: u32,
@@ -2554,6 +2562,9 @@ pub struct Cfg {
     /// F10 map marks on objective base groups (RARMOR, RLOGI, …) for the owning coalition.
     #[serde(default)]
     pub objective_group_marks: bool,
+    /// When true, F10 objective infobars omit numeric percents (bars + labels only).
+    #[serde(default)]
+    pub hide_markup_numeric_percentages: bool,
     /// F10 dashed lines between adjacent objectives held by different coalitions.
     #[serde(default)]
     pub front_line: bool,

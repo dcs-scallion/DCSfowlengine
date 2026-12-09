@@ -820,12 +820,22 @@ impl Db {
                         owner: obj.owner,
                         pos: llpos,
                     });
+                    let production = match &obj.kind {
+                        ObjectiveKind::Logistics => {
+                            super::logistics::effective_hub_production(
+                                &self.ephemeral.cfg,
+                                &self.persisted,
+                                obj,
+                            )
+                        }
+                        _ => obj.production,
+                    };
                     self.ephemeral.stat(Stat::ObjectiveHealth {
                         id: *oid,
                         last_change: obj.last_change_ts,
                         health: obj.health,
                         logi: obj.logi,
-                        production: Some(obj.production),
+                        production: Some(production),
                         threatened: Some(obj.threatened),
                     });
                     self.ephemeral.stat(Stat::ObjectiveSupply {
@@ -2162,6 +2172,7 @@ impl Db {
         let mut check_close_units = |units: &Map<UnitId, SpawnedUnit>,
                                      close_units: &FxHashSet<UnitId>,
                                      csar_pilots: &SetM<GroupId>,
+                                     crates: &SetM<GroupId>,
                                      obj: &Objective,
                                      spawn: &mut bool,
                                      threat: &mut bool| {
@@ -2176,6 +2187,7 @@ impl Db {
                         || unit.tags.0.contains(UnitTag::Helicopter);
                     let unarmed = unit.tags.0.contains(UnitTag::Unarmed);
                     let csar = csar_pilots.contains(&unit.group);
+                    let fowl_crate = crates.contains(&unit.group);
                     let cull_dist = if air {
                         cull_distance
                     } else {
@@ -2183,7 +2195,10 @@ impl Db {
                     };
                     let dist = na::distance_squared(&obj.zone.pos().into(), &unit.pos.into());
                     if dist <= cull_dist {
-                        *spawn = true;
+                        // Crates/CSAR: no spawn keep-alive (would reveal presence).
+                        if !csar && !fowl_crate {
+                            *spawn = true;
+                        }
                         if unarmed || csar {
                         } else if air {
                             let threat_dist =
@@ -2247,6 +2262,7 @@ impl Db {
                 &self.persisted.units,
                 &self.ephemeral.units_potentially_close_to_enemies,
                 &self.persisted.csar_pilots,
+                &self.persisted.crates,
                 obj,
                 &mut spawn,
                 &mut is_threatened,
@@ -2356,12 +2372,22 @@ impl Db {
             .retain(|uid| is_close_to_enemies.contains(uid));
         for oid in became_threatened.iter().chain(became_clear.iter()) {
             if let Ok(obj) = objective!(self, oid) {
+                let production = match &obj.kind {
+                    ObjectiveKind::Logistics => {
+                        super::logistics::effective_hub_production(
+                            &self.ephemeral.cfg,
+                            &self.persisted,
+                            obj,
+                        )
+                    }
+                    _ => obj.production,
+                };
                 self.ephemeral.stat(Stat::ObjectiveHealth {
                     id: *oid,
                     last_change: now,
                     health: obj.health,
                     logi: obj.logi,
-                    production: Some(obj.production),
+                    production: Some(production),
                     threatened: Some(obj.threatened),
                 });
             }

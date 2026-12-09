@@ -33,7 +33,10 @@ use bfprotocols::{
         Briefing, CampaignState, ObjectiveDetails, ObjectiveInfo,
     },
     cfg::{Cfg, DeployableKind},
-    db::{group::GroupId, objective::ObjectiveId},
+    db::{
+        group::GroupId,
+        objective::{ObjectiveId, ObjectiveKind},
+    },
     perf::Perf,
     stats::Stat,
 };
@@ -180,6 +183,8 @@ pub enum AdminCommand {
         name: String,
     },
     QueryCampaignState,
+    /// Dashboard ADMIN: free-join counters for unlinked pilots
+    QueryWebLinkGates,
     QueryPerf,
     QueryBriefing {
         side: Side,
@@ -1422,11 +1427,20 @@ pub(crate) fn query_objectives(ctx: &Context) -> Vec<ObjectiveInfo> {
                 logi: obj.logi(),
                 supply: obj.supply(),
                 fuel: obj.fuel(),
-                // Occupied OLO: hide Production (same as Discord live map).
+                // Occupied OLO: hide; Logistics: F10/Discord display % (all assigned OPR).
                 production: if obj.is_occupied_logistics_hub() {
                     None
                 } else {
-                    Some(obj.production())
+                    Some(match obj.kind() {
+                        ObjectiveKind::Logistics => {
+                            crate::db::logistics::effective_hub_production(
+                                &ctx.db.ephemeral.cfg,
+                                &ctx.db.persisted,
+                                obj,
+                            )
+                        }
+                        _ => obj.production(),
+                    })
                 },
                 threatened: obj.threatened(),
                 captureable: obj.captureable(),
@@ -1477,7 +1491,16 @@ pub(crate) fn query_objective_details(ctx: &Context, name: &str) -> Result<Objec
             production: if obj.is_occupied_logistics_hub() {
                 None
             } else {
-                Some(obj.production())
+                Some(match obj.kind() {
+                    ObjectiveKind::Logistics => {
+                        crate::db::logistics::effective_hub_production(
+                            &ctx.db.ephemeral.cfg,
+                            &ctx.db.persisted,
+                            obj,
+                        )
+                    }
+                    _ => obj.production(),
+                })
             },
             threatened: obj.threatened(),
             captureable: obj.captureable(),
@@ -1823,6 +1846,27 @@ pub(super) fn run_admin_commands(ctx: &mut Context, lua: MizLua) -> Result<Admin
                 match serde_json::to_string(&state) {
                     Ok(json) => replies.push(NetIdxValue::from(json)),
                     Err(e) => reply_err!("failed to serialize campaign state: {e:?}"),
+                }
+            }
+            AdminCommand::QueryWebLinkGates => {
+                let limit = ctx.db.ephemeral.cfg.web_link_free_joins;
+                let gates: Vec<_> = (&ctx.db.persisted.web_link_gates)
+                    .into_iter()
+                    .map(|(ucid, g)| {
+                        serde_json::json!({
+                            "ucid": ucid.to_string(),
+                            "free_joins_used": g.free_joins_used,
+                            "linked": g.linked,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "free_joins_limit": limit,
+                    "gates": gates,
+                });
+                match serde_json::to_string(&payload) {
+                    Ok(json) => replies.push(NetIdxValue::from(json)),
+                    Err(e) => reply_err!("failed to serialize web-link gates: {e:?}"),
                 }
             }
             AdminCommand::QueryPerf => match serde_json::to_string(&query_perf()) {
