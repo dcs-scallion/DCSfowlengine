@@ -10,7 +10,7 @@ use bfprotocols::{
     },
     perf::PerfInner,
     shots::{Dead, Shot, Who},
-    stats::{DetectionSource, EnId, Pos, Stat, StaticKillKind, WarLossBucket},
+    stats::{DetectionSource, EnId, PointsEconomyKind, Pos, Stat, StaticKillKind, WarLossBucket},
 };
 use chrono::prelude::*;
 use dcso3::{
@@ -804,6 +804,12 @@ pub(crate) struct StatsDbInner {
     static_kill_seen: Tree<(RoundId, UnitId, i64), KillId>,
     /// Victim-side Discord War losses: (round, bucket, side_key 0=Blue/1=Red) → count.
     war_loss_counts: Tree<(RoundId, WarLossBucket, u8), u32>,
+    /// Dynamic cargo absorb deliveries: (round, side_key 0=Blue/1=Red) → (count, tonnage_kg).
+    dynamic_cargo: Tree<(RoundId, u8), (u32, u64)>,
+    /// Player deaths this round (Who::Player victims): (round, side_key 0=Blue/1=Red) → count.
+    player_deaths: Tree<(RoundId, u8), u32>,
+    /// Points economy breakdown (Discord Points sidebar; refunds are negative Invested*).
+    points_economy: Tree<(RoundId, u8, PointsEconomyKind), i64>,
     aircraft_sorties: Tree<(RoundId, std::string::String), (u32, f32)>,
     pilot_last_activity: Tree<(Ucid, RoundId), DateTime<Utc>>,
     admin_bans: Tree<Ucid, BanRecord>,
@@ -953,6 +959,7 @@ fn stat_variant_name(s: &Stat) -> &'static str {
         Stat::Points { .. } => "Points",
         Stat::PointsTransfer { .. } => "PointsTransfer",
         Stat::PointsTransferToObjective { .. } => "PointsTransferToObjective",
+        Stat::PointsEconomy { .. } => "PointsEconomy",
         Stat::Bind { .. } => "Bind",
         Stat::WebClaim { .. } => "WebClaim",
         Stat::ConvoyDestroyed { .. } => "ConvoyDestroyed",
@@ -1096,6 +1103,9 @@ impl StatsDb {
             static_kills: Tree::open(&db, "static_kills")?,
             static_kill_seen: Tree::open(&db, "static_kill_seen")?,
             war_loss_counts: Tree::open(&db, "war_loss_counts")?,
+            dynamic_cargo: Tree::open(&db, "dynamic_cargo")?,
+            player_deaths: Tree::open(&db, "player_deaths")?,
+            points_economy: Tree::open(&db, "points_economy")?,
             aircraft_sorties: Tree::open(&db, "aircraft_sorties")?,
             pilot_last_activity: Tree::open(&db, "pilot_last_activity")?,
             admin_bans: Tree::open(&db, "admin_bans")?,
@@ -2405,6 +2415,11 @@ impl StatsDb {
                 )?;
                 // End open flight on death: End time + duration + hours (Lost, not Landed).
                 self.finalize_open_sorties(*ucid, ctx.round, dead.time, true)?;
+                if let Some(sk) = war_loss_side_key(*dead.victim.side()) {
+                    self.player_deaths.fetch_and_update(&(ctx.round, sk), |v| {
+                        Some(v.unwrap_or(0).saturating_add(1))
+                    })?;
+                }
             }
             Who::AI { .. } => {}
         }
@@ -4055,6 +4070,82 @@ impl StatsDb {
         Ok(())
     }
 
+    /// Dest-side dynamic cargo absorb (same attribution as Discord map campaign stats).
+    fn record_dynamic_cargo_delivery(
+        &self,
+        ctx: &StatCtxInner,
+        to: ObjectiveId,
+        by: Ucid,
+        weight_kg: f64,
+    ) -> Result<()> {
+        let side = self
+            .objectives
+            .get(&(ctx.round, to))?
+            .map(|o| o.owner)
+            .filter(|s| matches!(s, Side::Blue | Side::Red))
+            .or_else(|| self.pilot_side_in_round(&by, ctx.round).ok().flatten());
+        let Some(sk) = side.and_then(war_loss_side_key) else {
+            return Ok(());
+        };
+        let kg = weight_kg.max(0.).floor() as u64;
+        self.dynamic_cargo
+            .fetch_and_update(&(ctx.round, sk), |v| {
+                let (n, tons_kg) = v.unwrap_or((0, 0));
+                Some((n.saturating_add(1), tons_kg.saturating_add(kg)))
+            })?;
+        Ok(())
+    }
+
+    /// Dynamic cargo Deliveries + tonnage_kg for active/selected round (Blue, Red).
+    pub(crate) fn dynamic_cargo_totals(
+        &self,
+        inst: &InstanceId,
+        round_id: Option<u64>,
+    ) -> Result<(u32, u32, u64, u64)> {
+        let Some(rid) = self.resolve_round_id(inst, round_id)? else {
+            return Ok((0, 0, 0, 0));
+        };
+        let (blue_n, blue_kg) = self.dynamic_cargo.get(&(rid, 0))?.unwrap_or((0, 0));
+        let (red_n, red_kg) = self.dynamic_cargo.get(&(rid, 1))?.unwrap_or((0, 0));
+        Ok((blue_n, red_n, blue_kg, red_kg))
+    }
+
+    /// Player deaths (Who::Player) for active/selected round — Discord "Players' deaths".
+    pub(crate) fn player_death_totals(
+        &self,
+        inst: &InstanceId,
+        round_id: Option<u64>,
+    ) -> Result<(u32, u32)> {
+        let Some(rid) = self.resolve_round_id(inst, round_id)? else {
+            return Ok((0, 0));
+        };
+        let blue = self.player_deaths.get(&(rid, 0))?.unwrap_or(0);
+        let red = self.player_deaths.get(&(rid, 1))?.unwrap_or(0);
+        Ok((blue, red))
+    }
+
+    /// Points economy breakdown for active/selected round — Discord Points sidebar.
+    /// Returns rows ordered as `PointsEconomyKind::ALL`, each `(kind, blue, red)`.
+    pub(crate) fn points_economy_totals(
+        &self,
+        inst: &InstanceId,
+        round_id: Option<u64>,
+    ) -> Result<Vec<(PointsEconomyKind, i64, i64)>> {
+        let Some(rid) = self.resolve_round_id(inst, round_id)? else {
+            return Ok(PointsEconomyKind::ALL
+                .iter()
+                .map(|k| (*k, 0i64, 0i64))
+                .collect());
+        };
+        let mut rows = Vec::with_capacity(PointsEconomyKind::ALL.len());
+        for kind in PointsEconomyKind::ALL {
+            let blue = self.points_economy.get(&(rid, 0, kind))?.unwrap_or(0);
+            let red = self.points_economy.get(&(rid, 1, kind))?.unwrap_or(0);
+            rows.push((kind, blue, red));
+        }
+        Ok(rows)
+    }
+
     /// Aggregate WAR LOSSES for dashboard (Discord buckets; `Stat::WarLoss` events).
     /// `all_time`: every round of `inst`. Else: `round_id` or resolved current round.
     pub(crate) fn war_losses(
@@ -4599,9 +4690,12 @@ impl StatsDb {
                     |agg| agg.supply_transfers += 1,
                 )?;
             }
-            Stat::DynamicCargoDelivery { .. } => {
-                // Reserved for a future dashboard counter (Supply Runs uses SupplyTransfer).
-            }
+            Stat::DynamicCargoDelivery {
+                from: _,
+                to,
+                by,
+                weight_kg,
+            } => self.record_dynamic_cargo_delivery(ctx, to, by, weight_kg)?,
             Stat::CsarRescue { by, enemy: _ } => {
                 self.pilots.bump_csar(by, ctx.round)?;
             }
@@ -4976,6 +5070,21 @@ impl StatsDb {
                 }
                 Err(e) => warn!("WebClaim ucid={id} rejected: {e}"),
             },
+            Stat::PointsEconomy {
+                side,
+                kind,
+                amount,
+                time: _,
+            } => {
+                if let Some(sk) = war_loss_side_key(side) {
+                    if amount != 0 {
+                        self.points_economy
+                            .fetch_and_update(&(ctx.round, sk, kind), |v| {
+                                Some(v.unwrap_or(0).saturating_add(amount))
+                            })?;
+                    }
+                }
+            }
             Stat::PointsTransferToObjective { from: _, to: _, points: _ } => {
                 // Not currently tracked in database
             }
@@ -5227,6 +5336,10 @@ impl StatsDb {
         self.deploys.clear()?;
         self.aircraft_sorties.clear()?;
         self.pilot_last_activity.clear()?;
+        self.war_loss_counts.clear()?;
+        self.dynamic_cargo.clear()?;
+        self.player_deaths.clear()?;
+        self.points_economy.clear()?;
         // Trails & weather
         self.trail_points.clear()?;
         self.round_instance.clear()?;
@@ -5295,6 +5408,10 @@ impl StatsDb {
         self.deploys.clear()?;
         self.aircraft_sorties.clear()?;
         self.pilot_last_activity.clear()?;
+        self.war_loss_counts.clear()?;
+        self.dynamic_cargo.clear()?;
+        self.player_deaths.clear()?;
+        self.points_economy.clear()?;
         self.trail_points.clear()?;
         self.jsonl_sealed.clear()?;
         self.round_instance.clear()?;

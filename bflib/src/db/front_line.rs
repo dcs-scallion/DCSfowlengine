@@ -66,6 +66,9 @@ pub(super) struct FrontLine {
     segment_count: usize,
     water_grid: Option<WaterGridMask>,
     map_quads: Vec<FrontLineMapQuad>,
+    /// Hash of every `build_front_quads` input at the last build; `None` forces a rebuild.
+    built_key: Option<u64>,
+    water_gen: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -866,6 +869,9 @@ fn owner_revision(persisted: &Persisted) -> u64 {
         id.hash(&mut hasher);
         if let Some(obj) = persisted.objectives.get(&id) {
             obj.owner.hash(&mut hasher);
+            let pos = obj.zone.pos();
+            pos.x.to_bits().hash(&mut hasher);
+            pos.y.to_bits().hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -964,6 +970,7 @@ impl FrontLine {
         self.owner_revision = 0;
         self.segment_count = 0;
         self.map_quads.clear();
+        self.built_key = None;
     }
 
     pub fn sync(&mut self, cfg: &Cfg, persisted: &Persisted, msgq: &mut MsgQ) -> bool {
@@ -986,6 +993,18 @@ impl FrontLine {
         }
 
         let revision = owner_revision(persisted);
+        let cache_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = fxhash::FxHasher::default();
+            revision.hash(&mut h);
+            participant_count.hash(&mut h);
+            cfg.front_line_grid_size_meters.to_bits().hash(&mut h);
+            self.water_gen.hash(&mut h);
+            h.finish()
+        };
+        if self.built_key == Some(cache_key) && !self.marks_by_key.is_empty() {
+            return false;
+        }
         let bbox = bbox_from_sites(&sites);
         let (want, _nx, _ny, _cell_m, seg_count, _chains, _quads) =
             build_front_quads(
@@ -995,6 +1014,7 @@ impl FrontLine {
                 self.water_grid.as_ref(),
             );
         self.map_quads = want.iter().filter_map(map_quad_from_spec).collect();
+        self.built_key = Some(cache_key);
         if revision == self.owner_revision
             && participant_count == self.participant_count
             && seg_count == self.segment_count
@@ -1049,6 +1069,8 @@ impl FrontLine {
             info!("front line: loaded water grid from {:?}", path);
         }
         self.water_grid = loaded;
+        self.water_gen = self.water_gen.wrapping_add(1);
+        self.built_key = None;
     }
 }
 

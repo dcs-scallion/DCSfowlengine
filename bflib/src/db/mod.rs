@@ -333,6 +333,13 @@ impl Db {
                     spec: Deployable { ewr: Some(ewr), .. },
                     ..
                 } => {
+                    // Skip delayspawnq / not-yet-born DEP EWR (planned pos only).
+                    let spawned = group.units.into_iter().any(|uid| {
+                        self.ephemeral.get_object_id_by_uid(uid).is_some()
+                    });
+                    if !spawned {
+                        return None;
+                    }
                     let pos = centroid3d(
                         group
                             .units

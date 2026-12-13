@@ -65,6 +65,39 @@ pub enum StaticKillKind {
     ObjectiveStatic,
 }
 
+/// Dashboard Points economy bucket (Discord live-map Points sidebar).
+/// Independent of `discord_map.campaign_stats` so bfdb keeps data when the
+/// map is off. Refunds are sent as negative-amount `Invested*` events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointsEconomyKind {
+    BalancingGain,
+    ActiveGain,
+    InvestedAir,
+    InvestedGround,
+    InvestedNavy,
+}
+
+impl PointsEconomyKind {
+    pub const ALL: [PointsEconomyKind; 5] = [
+        Self::BalancingGain,
+        Self::ActiveGain,
+        Self::InvestedAir,
+        Self::InvestedGround,
+        Self::InvestedNavy,
+    ];
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::BalancingGain => "balancing_gain",
+            Self::ActiveGain => "active_gain",
+            Self::InvestedAir => "invested_air",
+            Self::InvestedGround => "invested_ground",
+            Self::InvestedNavy => "invested_navy",
+        }
+    }
+}
+
 /// Discord live-map "War losses" row (victim-side). Dashboard aggregates `Stat::WarLoss`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -415,6 +448,15 @@ pub enum Stat {
         from: Ucid,
         to: ObjectiveId,
         points: u32,
+    },
+    /// Dashboard Points economy delta (Discord Points sidebar). Emitted
+    /// independent of `discord_map.campaign_stats`; refunds are sent as
+    /// negative-amount `InvestedAir|Ground|Navy` events.
+    PointsEconomy {
+        side: Side,
+        kind: PointsEconomyKind,
+        amount: i64,
+        time: DateTime<Utc>,
     },
     Bind {
         id: Ucid,

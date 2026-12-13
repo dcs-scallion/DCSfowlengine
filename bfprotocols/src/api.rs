@@ -276,4 +276,26 @@ pub struct CampaignState {
     /// Effective weather profile index (0 = best). Omitted when weather cycle off.
     #[serde(default)]
     pub weather_preset_index: Option<u32>,
+    /// ME calendar date (`YYYY-MM-DD`) at current mission time.
+    #[serde(default)]
+    pub mission_date: Option<String>,
+    /// Time-of-day in seconds since midnight (0..86400).
+    #[serde(default)]
+    pub mission_tod_secs: Option<u32>,
+    /// Elapsed mission days (0-based, Day 1 on the UI = `+1`).
+    #[serde(default)]
+    pub mission_elapsed_days: Option<u32>,
+    /// Current balancing periodic award per side (0 when disabled / solo-side).
+    #[serde(default)]
+    pub balancing_blue: Option<i32>,
+    #[serde(default)]
+    pub balancing_red: Option<i32>,
+    /// Spawned ship carriers currently alive per side.
+    #[serde(default)]
+    pub carriers_blue: Option<u32>,
+    #[serde(default)]
+    pub carriers_red: Option<u32>,
+    /// Dedicated DCS product version (same source as Discord map header; independent of that feature).
+    #[serde(default)]
+    pub dcs_version: Option<String>,
 }

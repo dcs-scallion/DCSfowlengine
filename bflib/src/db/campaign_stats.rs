@@ -9,7 +9,7 @@ use anyhow::Result;
 use bfprotocols::{
     cfg::{ActionKind, LifeType, UnitTag, Vehicle},
     db::group::GroupId,
-    stats::{Stat, WarLossBucket},
+    stats::{PointsEconomyKind, Stat, WarLossBucket},
 };
 use chrono::{NaiveDate, prelude::*};
 use dcso3::{coalition::Side, net::Ucid, MizLua};
@@ -21,6 +21,16 @@ pub enum InvestBucket {
     Air,
     Ground,
     Navy,
+}
+
+impl InvestBucket {
+    fn invested_kind(self) -> PointsEconomyKind {
+        match self {
+            Self::Air => PointsEconomyKind::InvestedAir,
+            Self::Ground => PointsEconomyKind::InvestedGround,
+            Self::Navy => PointsEconomyKind::InvestedNavy,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -464,15 +474,31 @@ impl Db {
     }
 
     pub fn campaign_on_sideswitch(&mut self, ucid: Ucid, new_side: Side) {
-        if !self.campaign_stats_active() {
-            return;
-        }
         let player_points = self
             .persisted
             .players
             .get(&ucid)
             .map(|p| p.points as i64)
             .unwrap_or(0);
+        // Old side peek from Discord entrants — only reliable path we have
+        // when campaign_stats was on before. Fresh campaigns with Discord off
+        // from the start miss sideswitch economy events (edge case).
+        let old_side_hint = self
+            .persisted
+            .campaign_stats
+            .entrants
+            .get(&ucid)
+            .copied();
+        if let Some(old) = old_side_hint {
+            if old != new_side && player_points != 0 {
+                self.emit_points_economy(old, PointsEconomyKind::ActiveGain, -player_points);
+                self.emit_points_economy(new_side, PointsEconomyKind::ActiveGain, player_points);
+            }
+        }
+
+        if !self.campaign_stats_active() {
+            return;
+        }
         let old = self.persisted.campaign_stats.entrants.insert(ucid, new_side);
         let Some(old) = old else {
             if let Some(c) = self.persisted.campaign_stats.coalition_mut(new_side) {
@@ -613,8 +639,25 @@ impl Db {
         }
     }
 
+    /// Dashboard-independent Points economy Stat. Caller must have checked `amount != 0`.
+    fn emit_points_economy(&mut self, side: Side, kind: PointsEconomyKind, amount: i64) {
+        if !matches!(side, Side::Blue | Side::Red) {
+            return;
+        }
+        self.ephemeral.stat(Stat::PointsEconomy {
+            side,
+            kind,
+            amount,
+            time: Utc::now(),
+        });
+    }
+
     pub fn campaign_on_active_gain(&mut self, side: Side, amount: i64) {
-        if !self.campaign_stats_active() || amount == 0 {
+        if amount == 0 {
+            return;
+        }
+        self.emit_points_economy(side, PointsEconomyKind::ActiveGain, amount);
+        if !self.campaign_stats_active() {
             return;
         }
         if let Some(c) = self.persisted.campaign_stats.coalition_mut(side) {
@@ -624,7 +667,11 @@ impl Db {
     }
 
     pub fn campaign_on_balancing_gain(&mut self, side: Side, amount: i64) {
-        if !self.campaign_stats_active() || amount == 0 {
+        if amount == 0 {
+            return;
+        }
+        self.emit_points_economy(side, PointsEconomyKind::BalancingGain, amount);
+        if !self.campaign_stats_active() {
             return;
         }
         if let Some(c) = self.persisted.campaign_stats.coalition_mut(side) {
@@ -640,6 +687,16 @@ impl Db {
         player_amount: u32,
         objective_amount: u32,
     ) {
+        if player_amount > 0 {
+            self.emit_points_economy(side, bucket.invested_kind(), player_amount as i64);
+        }
+        if objective_amount > 0 {
+            self.emit_points_economy(
+                side,
+                PointsEconomyKind::InvestedGround,
+                objective_amount as i64,
+            );
+        }
         if !self.campaign_stats_active() {
             return;
         }
@@ -668,6 +725,16 @@ impl Db {
         player_amount: u32,
         objective_amount: u32,
     ) {
+        if player_amount > 0 {
+            self.emit_points_economy(side, bucket.invested_kind(), -(player_amount as i64));
+        }
+        if objective_amount > 0 {
+            self.emit_points_economy(
+                side,
+                PointsEconomyKind::InvestedGround,
+                -(objective_amount as i64),
+            );
+        }
         if !self.campaign_stats_active() {
             return;
         }

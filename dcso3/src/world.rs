@@ -11,7 +11,7 @@ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
 FITNESS FOR A PARTICULAR PURPOSE.
 */
 
-use super::{as_tbl, event::Event, unit::Unit, wrap_f, String};
+use super::{as_tbl, as_tbl_ref, event::Event, unit::Unit, wrap_f, String};
 use crate::{
     airbase::Airbase,
     atomic_id, cvt_err,
@@ -22,10 +22,37 @@ use crate::{
 };
 use anyhow::Result;
 use compact_str::format_compact;
-use log::warn;
+use log::{info, warn};
 use mlua::{prelude::*, Value};
 use serde_derive::{Deserialize, Serialize};
 use std::ops::Deref;
+
+/// Temporary Birth (id=15) probe: raw initiator before FromLua. Remove after diagnosis.
+fn probe_birth_event_raw(ev: &Value) {
+    let Ok(tbl) = as_tbl_ref("Event", ev) else {
+        return;
+    };
+    let Ok(id) = tbl.raw_get::<_, i64>("id") else {
+        return;
+    };
+    if id != 15 {
+        return;
+    }
+    match tbl.raw_get::<_, Value>("initiator") {
+        Err(_) => info!("birth probe: id=15 initiator missing"),
+        Ok(Value::Nil) => info!("birth probe: id=15 initiator=Nil"),
+        Ok(Value::Table(t)) => {
+            let class = t
+                .get_metatable()
+                .and_then(|m| m.raw_get::<_, String>("className_").ok())
+                .unwrap_or_else(|| "?".into());
+            let oid = t.raw_get::<_, i64>("id_").ok();
+            let cat = t.call_method::<_, i64>("getCategory", ()).ok();
+            info!("birth probe: id=15 class={class} object_id={oid:?} getCategory={cat:?}");
+        }
+        Ok(other) => info!("birth probe: id=15 initiator={other:?}"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum SearchVolume {
@@ -148,6 +175,7 @@ impl<'lua> World<'lua> {
             "onEvent",
             self.lua
                 .create_function(move |lua, (_, ev): (Value, Value)| {
+                    probe_birth_event_raw(&ev);
                     match Event::from_lua(ev, lua) {
                         Ok(ev) => wrap_f("event handler", MizLua(lua), |lua| f(lua, ev)),
                         Err(e) => {

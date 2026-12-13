@@ -248,6 +248,9 @@ pub struct SpawnedGroup {
     /// Remaining prepaid billable rounds (crate unpack/repair, or troop first deploy / helo rearm).
     #[serde(default)]
     pub free_billable_ammo: u32,
+    /// Estimated remaining allowlisted rounds (getAmmo often omits mortar HE after spawn).
+    #[serde(default)]
+    pub billable_ammo_remaining: u32,
 }
 
 impl Db {
@@ -1034,6 +1037,7 @@ impl Db {
             tags: UnitTags(BitFlags::empty()),
             full_billable_ammo: 0,
             free_billable_ammo: 0,
+            billable_ammo_remaining: 0,
         };
         for unit in template.group.units()?.into_iter() {
             let unit = unit?;
@@ -1486,6 +1490,7 @@ impl Db {
             tags,
             full_billable_ammo: 0,
             free_billable_ammo: 0,
+            billable_ammo_remaining: 0,
         };
         self.persisted.units.insert_cow(uid, spawned_unit);
         self.persisted.units_by_name.insert_cow(unit_name, uid);

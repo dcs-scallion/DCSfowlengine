@@ -35,7 +35,13 @@ use std::{
     str::FromStr,
 };
 
+mod ai_opposition;
 mod example;
+
+pub use ai_opposition::{
+    AiOppositionCfg, AmbientMissionCfg, AmbientMissionKind, AmbientOppositionCfg,
+    ReactiveOppositionCfg,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Vehicle(pub String);
@@ -1039,10 +1045,10 @@ pub struct PointsCfg {
     /// not cover all weapons, and the default is zero.
     #[serde(default)]
     pub weapon_cost: FxHashMap<String, u32>,
-    /// DCS `Ammo.desc.typeName` values billed for troop helo-rearm and JTAC arty
-    /// (mortar / RPG / MANPAD). Small-arms types omitted so they do not dilute cost.
-    #[serde(default)]
-    pub troop_billable_ammo: FxHashSet<String>,
+    /// DCS ammo `typeName` / `displayName` keys billed for troop/deployable helo-rearm
+    /// and JTAC arty (mortar / RPG / MANPAD / SPG / MLRS). Small-arms omitted.
+    #[serde(default, alias = "troop_billable_ammo")]
+    pub deployables_billable_ammo: FxHashSet<String>,
     /// Points to the rescuer for delivering a same-coalition downed pilot.
     #[serde(default)]
     pub csar_delivery_coalition_pilot: u32,
@@ -2562,7 +2568,8 @@ pub struct Cfg {
     /// F10 map marks on objective base groups (RARMOR, RLOGI, …) for the owning coalition.
     #[serde(default)]
     pub objective_group_marks: bool,
-    /// When true, F10 objective infobars omit numeric percents (bars + labels only).
+    /// When true, F10 objective infobars omit numeric percents on enemy objectives only
+    /// (bars + labels); friendly / own-coalition views keep the numbers.
     #[serde(default)]
     pub hide_markup_numeric_percentages: bool,
     /// F10 dashed lines between adjacent objectives held by different coalitions.
@@ -2806,6 +2813,9 @@ pub struct Cfg {
     /// Hours after deploy only the spawning player may run `-action` on that air AI; `0` or omit = no lock.
     #[serde(default)]
     pub ai_air_action_owner_hours: Option<u32>,
+    /// Ambient BARCAP / rare offense + reactive CAP/helo vs players (no AI↔AI cascade).
+    #[serde(default)]
+    pub ai_opposition: Option<AiOppositionCfg>,
 }
 
 impl Cfg {

@@ -31,7 +31,7 @@ use bfprotocols::{
     db::{group::GroupId as DbGid, objective::ObjectiveId},
     perf::Perf,
 };
-use compact_str::format_compact;
+use compact_str::{CompactString, format_compact};
 use dcso3::{
     MizLua, String,
     coalition::Side,
@@ -211,6 +211,15 @@ pub fn jtac_shift(lua: MizLua, arg: ArgTuple<Ucid, JtId>) -> Result<()> {
     Ok(())
 }
 
+fn jtac_arty_fail_panel(db: &mut Db, jtac: &Jtac, _ucid: &Ucid, detail: CompactString) {
+    db.ephemeral.msgs().panel_to_side(
+        10,
+        false,
+        jtac.side(),
+        String::from(detail.as_str()),
+    );
+}
+
 pub fn jtac_artillery_mission(lua: MizLua, arg: ArgQuad<JtId, DbGid, u8, Ucid>) -> Result<()> {
     let ctx = unsafe { Context::get_mut() };
     match ctx
@@ -233,10 +242,12 @@ pub fn jtac_artillery_mission(lua: MizLua, arg: ArgQuad<JtId, DbGid, u8, Ucid>) 
                 .panel_to_side(10, false, jtac.side(), msg)
         }
         Err(e) => {
-            let msg = format!("jtac {} could not start artillery mission {:?}", arg.fst, e);
-            ctx.db
-                .ephemeral
-                .panel_to_player(&ctx.db.persisted, 10, &arg.fth, msg);
+            let jtac = get_jtac(&ctx.jtac, &arg.fst).context("getting jtac")?;
+            let detail = format_compact!(
+                "ARTILLERY ABORT for {}: {e}",
+                arg.snd
+            );
+            jtac_arty_fail_panel(&mut ctx.db, jtac, &arg.fth, detail);
         }
     }
     Ok(())
@@ -264,10 +275,12 @@ pub fn jtac_artillery_fire_all(lua: MizLua, arg: ArgTriple<JtId, DbGid, Ucid>) -
                 .panel_to_side(10, false, jtac.side(), msg)
         }
         Err(e) => {
-            let msg = format!("jtac {} could not start artillery fire all mission {:?}", arg.fst, e);
-            ctx.db
-                .ephemeral
-                .panel_to_player(&ctx.db.persisted, 10, &arg.trd, msg);
+            let jtac = get_jtac(&ctx.jtac, &arg.fst).context("getting jtac")?;
+            let detail = format_compact!(
+                "ARTILLERY ABORT for {}: {e}",
+                arg.snd
+            );
+            jtac_arty_fail_panel(&mut ctx.db, jtac, &arg.trd, detail);
         }
     }
     Ok(())
@@ -374,11 +387,8 @@ pub fn jtac_artillery_combo_mission(lua: MizLua, arg: ArgQuad<JtId, DbGid, Vec<u
         }
         Err(e) => {
             let jtac = get_jtac(&ctx.jtac, &arg.fst).context("getting jtac")?;
-            let msg = format_compact!("Artillery Combo Mission failed: {e}");
-            ctx.db
-                .ephemeral
-                .msgs()
-                .panel_to_side(10, false, jtac.side(), msg);
+            let detail = format_compact!("ARTILLERY ABORT for {}: {e}", arg.snd);
+            jtac_arty_fail_panel(&mut ctx.db, jtac, &arg.fth, detail);
         }
     }
     Ok(())

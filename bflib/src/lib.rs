@@ -16,6 +16,7 @@ for more details.
 
 mod acmi_sanitize;
 mod admin;
+mod ai_opposition;
 mod bg;
 mod chatcmd;
 mod cockpit_cargo;
@@ -130,7 +131,7 @@ pub(crate) fn balanced_side_gain(own: u32, opp: u32, gain: i32) -> PeriodicSideA
     }
 }
 
-fn dcs_coalition_side_counts(lua: MizLua, ctx: &Context) -> Result<(u32, u32)> {
+pub(crate) fn dcs_coalition_side_counts(lua: MizLua, ctx: &Context) -> Result<(u32, u32)> {
     let net = Net::singleton(lua)?;
     let mut online_red = 0u32;
     let mut online_blue = 0u32;
@@ -2762,6 +2763,50 @@ fn award_periodic_points(ctx: &mut Context, lua: MizLua, ts: DateTime<Utc>) {
     }
 }
 
+#[derive(Default)]
+struct SnapshotStats {
+    ticks: u32,
+    dirty: u32,
+    flush_us: u64,
+    take_us: u64,
+    take_max_us: u64,
+    send_us: u64,
+}
+
+thread_local! {
+    static SNAPSHOT_STATS: std::cell::RefCell<SnapshotStats> =
+        std::cell::RefCell::new(SnapshotStats::default());
+}
+
+const SNAPSHOT_STATS_EVERY_DIRTY: u32 = 30;
+
+/// Splits the `snapshot` perf bucket; one log line per `SNAPSHOT_STATS_EVERY_DIRTY` dirty saves.
+fn snapshot_stats_record(
+    flush: std::time::Duration,
+    take: std::time::Duration,
+    send: Option<std::time::Duration>,
+) {
+    SNAPSHOT_STATS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.ticks += 1;
+        s.flush_us += flush.as_micros() as u64;
+        if let Some(send) = send {
+            let take_us = take.as_micros() as u64;
+            s.dirty += 1;
+            s.take_us += take_us;
+            s.take_max_us = s.take_max_us.max(take_us);
+            s.send_us += send.as_micros() as u64;
+        }
+        if s.dirty >= SNAPSHOT_STATS_EVERY_DIRTY {
+            info!(
+                "snapshot stats: ticks={} dirty={} flush={}us take(clone)={}us (max {}us) send={}us",
+                s.ticks, s.dirty, s.flush_us, s.take_us, s.take_max_us, s.send_us
+            );
+            *s = SnapshotStats::default();
+        }
+    });
+}
+
 fn run_slow_timed_events(
     lua: MizLua,
     ctx: &mut Context,
@@ -2837,6 +2882,7 @@ fn run_slow_timed_events(
         if let Err(e) = ctx.db.advance_actions(lua, &ctx.idx, &ctx.jtac, start_ts, perf) {
             error!("could not advance actions {e:?}")
         }
+        ai_opposition::tick(lua, ctx, perf, start_ts);
         let ts = Utc::now();
         if let Err(e) = ctx.ewr.update_tracks(
             lua,
@@ -2905,11 +2951,19 @@ fn run_slow_timed_events(
         update_jtac_contacts(ctx, lua);
         record_perf(&mut perf.update_jtac_contacts, ts);
         let now = Utc::now();
+        let t_flush = std::time::Instant::now();
         ctx.db.campaign_flush_online_before_save(now);
+        let flush = t_flush.elapsed();
         if ctx.db_ready {
-            if let Some(snap) = ctx.db.maybe_snapshot() {
+            let t_take = std::time::Instant::now();
+            let snap = ctx.db.maybe_snapshot();
+            let take = t_take.elapsed();
+            let send = snap.map(|snap| {
+                let t_send = std::time::Instant::now();
                 ctx.do_bg_task(bg::Task::SaveState(path.clone(), snap));
-            }
+                t_send.elapsed()
+            });
+            snapshot_stats_record(flush, take, send);
         }
         record_perf(&mut perf.snapshot, now);
         award_periodic_points(ctx, lua, start_ts);

@@ -310,6 +310,7 @@ pub fn apply_to_stat(stat: &mut Stat, table: &UcidAliasTable, event_ts: DateTime
         | Stat::WarLoss { .. }
         | Stat::Weather { .. }
         | Stat::GciPicture(_)
+        | Stat::PointsEconomy { .. }
         | Stat::ConvoyDestroyed { killer: None, .. } => {}
     }
 }

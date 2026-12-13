@@ -1373,6 +1373,21 @@ async fn api_stats(
         } else {
             (0, 0, 0, 0)
         };
+        let (cargo_deliveries_blue, cargo_deliveries_red, cargo_kg_blue, cargo_kg_red) =
+            if active_round.is_some() {
+                db.dynamic_cargo_totals(&inst.id, None).unwrap_or((0, 0, 0, 0))
+            } else {
+                (0, 0, 0, 0)
+            };
+        let (deaths_blue, deaths_red) = if active_round.is_some() {
+            db.player_death_totals(&inst.id, None).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        // Discord "Campaign strt" V1: UTC calendar date of the open round (not cross-round
+        // Discord campaign_stats.campaign_start_date — that dies with Discord map off).
+        let campaign_start = active_round
+            .map(|(_, _, r)| r.start.date_naive().format("%Y-%m-%d").to_string());
         Ok(serde_json::json!({
             "total_pilots": pilots.len(),
             "total_rounds": rounds.len(),
@@ -1381,6 +1396,7 @@ async fn api_stats(
                 "scenario": s.to_string(),
                 "start": r.start.to_rfc3339(),
             })),
+            "campaign_start": campaign_start,
             "objective_count": obj_count,
             "total_kills": total_kills,
             "restart_at": local_restart_at,
@@ -1389,6 +1405,12 @@ async fn api_stats(
             "red_registered": red_reg,
             "blue_online": blue_online,
             "red_online": red_online,
+            "cargo_deliveries_blue": cargo_deliveries_blue,
+            "cargo_deliveries_red": cargo_deliveries_red,
+            "cargo_tonnage_blue": cargo_kg_blue / 1000,
+            "cargo_tonnage_red": cargo_kg_red / 1000,
+            "deaths_blue": deaths_blue,
+            "deaths_red": deaths_red,
         }))
     })?;
 
@@ -1458,6 +1480,32 @@ async fn api_stats(
                                 });
                             }
                         }
+                        if let Some(d) = cs.mission_date.as_ref() {
+                            value["mission_date"] = serde_json::json!(d);
+                        }
+                        if let Some(s) = cs.mission_tod_secs {
+                            value["mission_tod_secs"] = serde_json::json!(s);
+                        }
+                        if let Some(d) = cs.mission_elapsed_days {
+                            value["mission_elapsed_days"] = serde_json::json!(d);
+                        }
+                        if let Some(b) = cs.balancing_blue {
+                            value["balancing_blue"] = serde_json::json!(b);
+                        }
+                        if let Some(r) = cs.balancing_red {
+                            value["balancing_red"] = serde_json::json!(r);
+                        }
+                        if let Some(b) = cs.carriers_blue {
+                            value["carriers_blue"] = serde_json::json!(b);
+                        }
+                        if let Some(r) = cs.carriers_red {
+                            value["carriers_red"] = serde_json::json!(r);
+                        }
+                        if let Some(v) = cs.dcs_version.as_ref() {
+                            if !v.is_empty() {
+                                value["dcs_version"] = serde_json::json!(v);
+                            }
+                        }
                     }
                     Err(e) => log::warn!(
                         "api_stats: query-campaign-state JSON parse failed: {e}; body_prefix={:?}",
@@ -1483,6 +1531,30 @@ async fn api_points(db: StatsDb, inst: Inst) -> std::result::Result<impl warp::R
             "name": name, "points": pts, "side": side,
         })).collect();
         Ok(serde_json::to_string(&json)?)
+    })?;
+    Ok(json_response(data))
+}
+
+/// GET /api/points-economy — Discord Points sidebar breakdown for RANKINGS → Points economy.
+/// Independent of `discord_map.campaign_stats`; emitted via `Stat::PointsEconomy`.
+async fn api_points_economy(
+    db: StatsDb,
+    inst: Inst,
+    round_id: Option<u64>,
+) -> std::result::Result<impl warp::Reply, Error> {
+    let data = task::block_in_place(|| -> Result<String> {
+        let rows = db.points_economy_totals(&inst.id, round_id)?;
+        let entries: Vec<_> = rows
+            .into_iter()
+            .map(|(kind, blue, red)| {
+                serde_json::json!({
+                    "id": kind.id(),
+                    "blue": blue,
+                    "red": red,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_string(&entries)?)
     })?;
     Ok(json_response(data))
 }
@@ -1564,6 +1636,16 @@ async fn api_online(
     db: StatsDb,
     inst: Inst,
 ) -> std::result::Result<impl warp::Reply, Error> {
+    // Connect rows persist after a DCS crash until Disconnect arrives — do not
+    // advertise them while the same health probe that drives NO ENGINE failed.
+    let engine_up = match &*inst.health_cache.lock().unwrap() {
+        Some((_, ok, _)) => *ok,
+        None => true,
+    };
+    if !engine_up {
+        return Ok(json_response("[]".to_string()));
+    }
+
     let admin = match session_id {
         Some(id) => task::block_in_place(|| db.get_session(id))?
             .map(|s| s.is_admin)
@@ -5465,6 +5547,15 @@ async fn main() -> Result<()> {
         .and(with_instance(db.clone()))
         .then(api_points);
 
+    let points_economy = warp::path!("api" / "points-economy")
+        .and(with_db(db.clone()))
+        .and(with_instance(db.clone()))
+        .and(warp::query::<std::collections::HashMap<std::string::String, std::string::String>>())
+        .then(|db, inst, q: std::collections::HashMap<std::string::String, std::string::String>| {
+            let round_id = q.get("round").and_then(|s| s.parse::<u64>().ok());
+            api_points_economy(db, inst, round_id)
+        });
+
     let captures = warp::path!("api" / "captures")
         .and(with_db(db.clone()))
         .and(with_instance(db.clone()))
@@ -6142,6 +6233,7 @@ async fn main() -> Result<()> {
         .or(units)
         .or(online)
         .or(points)
+        .or(points_economy)
         .or(captures)
         .or(aircraft_usage)
         .or(trails)

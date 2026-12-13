@@ -899,31 +899,10 @@ impl Jtac {
                     Vector2::new(target.pos.x, target.pos.z),
                 );
 
-                // Get total ammunition from all units in the artillery group
-                let mut total_ammo = 0u8;
-                for unit_id in db.group(gid)?.units.into_iter() {
-                    let first = Unit::get_by_name(lua, &db.unit(unit_id)?.name)?
-                        .get_ammo()?
-                        .first();
-                    let unit_ammo = match first {
-                        Ok(ammo_info) => ammo_info.count()? as u8,
-                        Err(_e) => 0, // Skip units with no ammo
-                    };
-                    total_ammo = total_ammo.saturating_add(unit_ammo);
-                }
-
-                if total_ammo == 0 {
-                    bail!("Artillery Abort: {gid} is out of ammunition.");
-                }
-
+                // Ammo already validated by Jtacs::artillery_combo_mission.
                 let total_required = rounds_per_target * num_targets;
-                if total_ammo < total_required {
-                    bail!("Artillery Abort: {gid} has only {total_ammo} rounds remaining, cannot fire {total_required} rounds ({rounds_per_target} per target for {num_targets} targets).");
-                }
-
-                // Create fire tasks for each target
                 let mut fire_task_vec: Vec<Task> = vec![];
-                let mut allocated_ammo = total_ammo;
+                let mut allocated_ammo = total_required;
 
                 for (i, (_, target)) in self.contacts.iter().enumerate() {
                     if i >= num_targets as usize || allocated_ammo < rounds_per_target {
@@ -1438,6 +1417,12 @@ impl Jtacs {
             bail!("no target");
         };
         db.ensure_artillery_fire_range(shooter, Vector2::new(target.pos.x, target.pos.z))?;
+        db.ensure_artillery_not_rearming(lua, shooter)?;
+        let available = db.artillery_rounds_available(lua, shooter)?;
+        if available == 0 {
+            bail!("Artillery Abort: {shooter} is out of ammunition.");
+        }
+        let n = n.min(available.min(u32::from(u8::MAX)) as u8);
         db.charge_jtac_artillery_fire(lua, caller, shooter, n as u32)?;
         let adjustment = *self.artillery_adjustment.entry(*shooter).or_default();
         jtac.artillery_mission(db, lua, &adjustment, shooter, n)
@@ -1481,26 +1466,12 @@ impl Jtacs {
             bail!("no target");
         };
         db.ensure_artillery_fire_range(shooter, Vector2::new(target.pos.x, target.pos.z))?;
-        let billable = db.count_group_billable_ammo_live(lua, shooter);
-        let total_ammo = if billable > 0 {
-            billable.min(u32::from(u8::MAX)) as u8
-        } else {
-            let mut total = 0u8;
-            for unit_id in db.group(shooter)?.units.into_iter() {
-                let first = Unit::get_by_name(lua, &db.unit(unit_id)?.name)?
-                    .get_ammo()?
-                    .first();
-                let unit_ammo = match first {
-                    Ok(ammo_info) => ammo_info.count()? as u8,
-                    Err(_e) => 0,
-                };
-                total = total.saturating_add(unit_ammo);
-            }
-            total
-        };
-        if total_ammo == 0 {
+        db.ensure_artillery_not_rearming(lua, shooter)?;
+        let available = db.artillery_rounds_available(lua, shooter)?;
+        if available == 0 {
             bail!("Artillery Abort: {shooter} is out of ammunition.");
         }
+        let total_ammo = available.min(u32::from(u8::MAX)) as u8;
         db.charge_jtac_artillery_fire(lua, caller, shooter, total_ammo as u32)?;
         let adjustment = *self.artillery_adjustment.entry(*shooter).or_default();
         jtac.artillery_mission(db, lua, &adjustment, shooter, total_ammo)
@@ -1514,8 +1485,16 @@ impl Jtacs {
     ) -> Result<dcso3::String> {
         let billable = db.count_group_billable_ammo_live(lua, shooter);
         let group = db.group(shooter)?;
+        let allow = db
+            .ephemeral
+            .cfg
+            .points
+            .as_ref()
+            .map(|p| &p.deployables_billable_ammo);
         let mut total_ammo = 0u32;
-        let mut type_sums: SmallVec<[(CompactString, CompactString, u32); 8]> = SmallVec::new();
+        let mut type_sums: SmallVec<[(CompactString, CompactString, u32, bool); 24]> =
+            SmallVec::new();
+        let filter_total_to_billable = allow.map(|a| !a.is_empty()).unwrap_or(false);
 
         let dcs_group = Group::get_by_name(lua, group.name.as_str())
             .with_context(|| format_compact!("getting group {}", group.name))?;
@@ -1534,36 +1513,57 @@ impl Jtacs {
                     continue;
                 };
                 let n = ammo.count().unwrap_or(0);
-                total_ammo = total_ammo.saturating_add(n);
                 let typ = CompactString::from(ammo.type_name().unwrap_or_default().as_str());
                 let disp = CompactString::from(ammo.display_name().unwrap_or_default().as_str());
-                if let Some(slot) = type_sums.iter_mut().find(|(t, _, _)| t.as_str() == typ.as_str())
+                let is_billable = allow
+                    .map(|a| {
+                        crate::db::cargo::ammo_name_in_allowlist(typ.as_str(), a)
+                            || crate::db::cargo::ammo_name_in_allowlist(disp.as_str(), a)
+                    })
+                    .unwrap_or(false);
+                if !filter_total_to_billable || is_billable {
+                    total_ammo = total_ammo.saturating_add(n);
+                }
+                if let Some(slot) = type_sums
+                    .iter_mut()
+                    .find(|(t, _, _, _)| t.as_str() == typ.as_str())
                 {
                     slot.2 = slot.2.saturating_add(n);
-                } else if type_sums.len() < 8 {
-                    type_sums.push((typ, disp, n));
+                    slot.3 |= is_billable;
+                } else if type_sums.len() < 24 {
+                    type_sums.push((typ, disp, n, is_billable));
                 }
             }
         }
 
-        let types: SmallVec<[CompactString; 8]> = type_sums
+        type_sums.sort_by_key(|(_, _, _, bill)| !*bill);
+        let types: SmallVec<[CompactString; 12]> = type_sums
             .into_iter()
-            .map(|(typ, disp, n)| {
+            .take(12)
+            .map(|(typ, disp, n, bill)| {
+                let mark = if bill { "*" } else { "" };
                 if disp.is_empty() || disp.as_str() == typ.as_str() {
-                    format_compact!("{typ}:{n}")
+                    format_compact!("{mark}{typ}:{n}")
                 } else {
-                    format_compact!("{typ}/{disp}:{n}")
+                    format_compact!("{mark}{typ}/{disp}:{n}")
                 }
             })
             .collect();
 
         let g = db.group(shooter)?;
-        let result = format!(
-            "Artillery Group {shooter}: total={total_ammo}, billable={billable}, full_cached={}, free={}, types=[{}]",
-            g.full_billable_ammo,
-            g.free_billable_ammo,
-            types.join(", ")
-        );
+        // Set true to include total/billable/full_cached/remaining/free in get ammo.
+        const SHOW_AMMO_DEBUG: bool = false;
+        let types_s = types.join(", ");
+        let result = if SHOW_AMMO_DEBUG {
+            format!(
+                "Artillery Group {shooter}: total={total_ammo}, billable={billable}, full_cached={}, remaining={}, free={}, types=[{types_s}]",
+                g.full_billable_ammo,
+                g.billable_ammo_remaining,
+                g.free_billable_ammo,
+            )
+        } else {
+            format!("Artillery Group {shooter}: types=[{types_s}]")
+        };
         Ok(result.into())
     }
 
@@ -1585,23 +1585,9 @@ impl Jtacs {
         if jtac.target.is_none() {
             bail!("no target");
         }
-        let billable = db.count_group_billable_ammo_live(lua, shooter);
-        let total_ammo = if billable > 0 {
-            billable.min(u32::from(u8::MAX)) as u8
-        } else {
-            let mut total = 0u8;
-            for unit_id in db.group(shooter)?.units.into_iter() {
-                let first = Unit::get_by_name(lua, &db.unit(unit_id)?.name)?
-                    .get_ammo()?
-                    .first();
-                let unit_ammo = match first {
-                    Ok(ammo_info) => ammo_info.count()? as u8,
-                    Err(_e) => 0,
-                };
-                total = total.saturating_add(unit_ammo);
-            }
-            total
-        };
+        db.ensure_artillery_not_rearming(lua, shooter)?;
+        let available = db.artillery_rounds_available(lua, shooter)?;
+        let total_ammo = available.min(u32::from(u8::MAX)) as u8;
         let total_required = rounds_per_target.saturating_mul(num_targets);
         if total_ammo == 0 {
             bail!("Artillery Abort: {shooter} is out of ammunition.");
@@ -2017,66 +2003,85 @@ impl Jtacs {
                 lost!()
             }
         }
-        for unit in db.living_objective_statics() {
-            let id = EnId::Unit(unit.id);
-            macro_rules! lost_static {
-                () => {{
-                    match jtac.remove_contact(lua, db, &id) {
-                        Err(e) => warn!(
-                            "could not remove static jtac contact {} {:?}",
-                            unit.name, e
-                        ),
-                        Ok(false) => (),
-                        Ok(true) => lost_targets.push((jtac.side, jtac.gid, None)),
+        // ME/native JTAC cannot designate StaticObject / scenery; objective JTACs match that.
+        if matches!(&id, JtId::Group(g) if db.is_objective_jtac_group(g)) {
+            let drop: SmallVec<[EnId; 16]> = jtac
+                .contacts
+                .iter()
+                .filter(|(_, ct)| {
+                    ct.tags.contains(UnitTag::Structure) || ct.tags.contains(UnitTag::Factory)
+                })
+                .map(|(eid, _)| *eid)
+                .collect();
+            for eid in drop {
+                match jtac.remove_contact(lua, db, &eid) {
+                    Err(e) => warn!("could not remove static jtac contact {eid:?} {e:?}"),
+                    Ok(false) => (),
+                    Ok(true) => lost_targets.push((jtac.side, jtac.gid, None)),
+                }
+            }
+        } else {
+            for unit in db.living_objective_statics() {
+                let id = EnId::Unit(unit.id);
+                macro_rules! lost_static {
+                    () => {{
+                        match jtac.remove_contact(lua, db, &id) {
+                            Err(e) => warn!(
+                                "could not remove static jtac contact {} {:?}",
+                                unit.name, e
+                            ),
+                            Ok(false) => (),
+                            Ok(true) => lost_targets.push((jtac.side, jtac.gid, None)),
+                        }
+                        continue;
+                    }};
+                }
+                // Hostility by objective owner (unit.side can lag after capture).
+                let owner = db
+                    .persisted
+                    .objectives_by_group
+                    .get(&unit.group)
+                    .and_then(|oid| db.persisted.objectives.get(oid))
+                    .map(|o| o.owner);
+                let hostile = match owner {
+                    Some(Side::Neutral) | None => false,
+                    Some(s) => s != jtac.side,
+                };
+                if !hostile {
+                    continue;
+                }
+                let mut tags = unit.tags;
+                if let Ok(g) = db.group(&unit.group) {
+                    if g.class.is_production() {
+                        tags.0 |= UnitTag::Factory;
+                    } else if g.class == crate::db::objective::ObjGroupClass::ObjectiveStatic {
+                        tags.0 |= UnitTag::Structure;
                     }
-                    continue;
-                }};
-            }
-            // Hostility by objective owner (unit.side can lag after capture).
-            let owner = db
-                .persisted
-                .objectives_by_group
-                .get(&unit.group)
-                .and_then(|oid| db.persisted.objectives.get(oid))
-                .map(|o| o.owner);
-            let hostile = match owner {
-                Some(Side::Neutral) | None => false,
-                Some(s) => s != jtac.side,
-            };
-            if !hostile {
-                continue;
-            }
-            let mut tags = unit.tags;
-            if let Ok(g) = db.group(&unit.group) {
-                if g.class.is_production() {
-                    tags.0 |= UnitTag::Factory;
-                } else if g.class == crate::db::objective::ObjGroupClass::ObjectiveStatic {
-                    tags.0 |= UnitTag::Structure;
                 }
-            }
-            saw_units.insert(id);
-            let detected = detected.entry(id).or_default();
-            if !tags.contains(jtac.filter) {
-                lost_static!();
-            }
-            // ME statics: persisted pos + CFG AGL aim (no per-tick get_by_name).
-            let mut pos3 = unit.position.p.0;
-            pos3.y += static_aim;
-            let dist = na::distance_squared(&pos.into(), &pos3.into());
-            if dist > range {
-                lost_static!();
-            }
-            if let Some(ct) = jtac.contacts.get(&id) {
-                if !jtac_moved && (ct.pos - pos3).magnitude_squared() <= 2. {
+                saw_units.insert(id);
+                let detected = detected.entry(id).or_default();
+                if !tags.contains(jtac.filter) {
+                    lost_static!();
+                }
+                // ME statics: persisted pos + CFG AGL aim (no per-tick get_by_name).
+                let mut pos3 = unit.position.p.0;
+                pos3.y += static_aim;
+                let dist = na::distance_squared(&pos.into(), &pos3.into());
+                if dist > range {
+                    lost_static!();
+                }
+                if let Some(ct) = jtac.contacts.get(&id) {
+                    if !jtac_moved && (ct.pos - pos3).magnitude_squared() <= 2. {
+                        detected.detected = true;
+                        continue;
+                    }
+                }
+                if spec.nolos || landcache.is_visible(&land, dist.sqrt(), pos, pos3)? {
                     detected.detected = true;
-                    continue;
+                    jtac.add_unit_contact_at(unit, pos3, tags)
+                } else {
+                    lost_static!()
                 }
-            }
-            if spec.nolos || landcache.is_visible(&land, dist.sqrt(), pos, pos3)? {
-                detected.detected = true;
-                jtac.add_unit_contact_at(unit, pos3, tags)
-            } else {
-                lost_static!()
             }
         }
         for (ucid, player, inst) in db.instanced_players() {

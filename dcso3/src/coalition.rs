@@ -20,8 +20,11 @@ use super::{
     static_object::StaticObject,
     unit::Unit,
 };
-use crate::{record_perf, simple_enum, wrapped_table, LuaEnv, MizLua, Sequence};
+use crate::{
+    object::DcsObject, record_perf, simple_enum, wrapped_table, LuaEnv, MizLua, Sequence, String,
+};
 use anyhow::{anyhow, bail, Result};
+use log::info;
 use mlua::{prelude::*, Value};
 use serde_derive::{Deserialize, Serialize};
 use std::{fmt, ops::Deref, str::FromStr};
@@ -123,6 +126,9 @@ impl<'lua> Coalition<'lua> {
         country: Country,
         data: env::miz::Unit<'lua>,
     ) -> Result<Static<'lua>> {
+        let name_hint: String = data
+            .raw_get::<_, String>("name")
+            .unwrap_or_else(|_| "?".into());
         let tbl: LuaTable = record_perf!(
             add_static_object,
             self.t.call_function("addStaticObject", (country, data))?
@@ -130,16 +136,23 @@ impl<'lua> Coalition<'lua> {
         let mt = tbl
             .get_metatable()
             .ok_or_else(|| anyhow!("returned static object has no meta table"))?;
-        if mt.raw_get::<_, String>("className_")?.as_str() == "Airbase" {
-            Ok(Static::Airbase(Airbase::from_lua(
-                Value::Table(tbl),
-                self.lua,
-            )?))
+        let class: String = mt
+            .raw_get("className_")
+            .unwrap_or_else(|_| "?".into());
+        if class.as_str() == "Airbase" {
+            let ab = Airbase::from_lua(Value::Table(tbl), self.lua)?;
+            info!(
+                "addStaticObject probe: name={name_hint} class={class} (expect Birth)"
+            );
+            Ok(Static::Airbase(ab))
         } else {
-            Ok(Static::Static(StaticObject::from_lua(
-                Value::Table(tbl),
-                self.lua,
-            )?))
+            let st = StaticObject::from_lua(Value::Table(tbl), self.lua)?;
+            let oid = st.object_id().ok();
+            let name = st.get_name().unwrap_or(name_hint);
+            info!(
+                "addStaticObject probe: name={name} class={class} oid={oid:?} (expect Birth)"
+            );
+            Ok(Static::Static(st))
         }
     }
 

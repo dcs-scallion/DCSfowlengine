@@ -2283,7 +2283,7 @@ impl Default for Cfg {
                 provisional: false,
                 airframe_cost: FxHashMap::default(),
                 weapon_cost: FxHashMap::default(),
-                troop_billable_ammo: FxHashSet::default(),
+                deployables_billable_ammo: FxHashSet::default(),
                 strict: false,
                 periodic_point_gain: (0, 0),
                 balancing_point_gain: false,
@@ -2466,6 +2466,7 @@ impl Default for Cfg {
             debugging_online_blue_players: 0,
             debugging_objectives_coalition_switch: false,
             ai_air_action_owner_hours: None,
+            ai_opposition: None,
         }
     }
 }

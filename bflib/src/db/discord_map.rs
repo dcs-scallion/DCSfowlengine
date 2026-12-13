@@ -556,7 +556,7 @@ fn alive_carrier_pad_names(db: &Db) -> FxHashSet<(Side, String)> {
     out
 }
 
-fn count_spawned_ship_carriers(lua: MizLua, db: &Db) -> Result<(u32, u32)> {
+pub(crate) fn count_spawned_ship_carriers(lua: MizLua, db: &Db) -> Result<(u32, u32)> {
     let coalition = Coalition::singleton(lua)?;
     let cfg = &db.ephemeral.cfg;
     let alive_pads = alive_carrier_pad_names(db);
@@ -629,7 +629,7 @@ pub struct MissionClock {
     pub elapsed_days: u32,
 }
 
-fn mission_clock(lua: MizLua) -> Result<MissionClock> {
+pub(crate) fn mission_clock(lua: MizLua) -> Result<MissionClock> {
     mission_clock_inner(lua)
 }
 
@@ -803,7 +803,7 @@ fn format_max_crates(cfg: &Cfg) -> String {
     cfg.max_crates.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
 }
 
-fn balancing_points_display(cfg: &Cfg, online_red: u32, online_blue: u32) -> (i32, i32) {
+pub(crate) fn balancing_points_display(cfg: &Cfg, online_red: u32, online_blue: u32) -> (i32, i32) {
     let Some(points) = cfg.points.as_ref() else {
         return (0, 0);
     };

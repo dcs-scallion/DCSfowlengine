@@ -53,11 +53,13 @@ use mlua::{prelude::*, Value};
 use serde_derive::{Deserialize, Serialize};
 use smallvec::{smallvec, SmallVec};
 use std::{
+    cell::{Cell, RefCell},
     cmp::{max, min},
     collections::hash_map::Entry,
     mem,
     ops::{AddAssign, SubAssign},
     sync::Arc,
+    time::{Duration as StdDuration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -375,6 +377,107 @@ fn wh_diag(msg: impl AsRef<str>) {
     info!("warehouse diag: {}", msg.as_ref());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhPhase {
+    SyncFrom = 0,
+    SyncTo = 1,
+    Other = 2,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WhPhaseStats {
+    inv_reads: u32,
+    inv_rows: u32,
+    inv_us: u64,
+    fb_zero: u32,
+    fb_nonzero: u32,
+    fb_liquid: u32,
+    fb_us: u64,
+    reused: u32,
+}
+
+thread_local! {
+    static WH_PHASE: Cell<WhPhase> = const { Cell::new(WhPhase::Other) };
+    static WH_STATS: RefCell<[WhPhaseStats; 3]> = RefCell::new([WhPhaseStats::default(); 3]);
+}
+
+/// Scopes `WhPhase` for logistics stage attribution; restores previous phase on drop.
+struct WhPhaseGuard(WhPhase);
+
+impl WhPhaseGuard {
+    fn enter(phase: WhPhase) -> Self {
+        Self(WH_PHASE.with(|c| c.replace(phase)))
+    }
+}
+
+impl Drop for WhPhaseGuard {
+    fn drop(&mut self) {
+        WH_PHASE.with(|c| c.set(self.0));
+    }
+}
+
+fn wh_stats_update(f: impl FnOnce(&mut WhPhaseStats)) {
+    let phase = WH_PHASE.with(|c| c.get()) as usize;
+    WH_STATS.with(|s| f(&mut s.borrow_mut()[phase]));
+}
+
+fn wh_stats_inventory_read(rows: usize, elapsed: StdDuration) {
+    wh_stats_update(|s| {
+        s.inv_reads += 1;
+        s.inv_rows += rows as u32;
+        s.inv_us += elapsed.as_micros() as u64;
+    });
+}
+
+fn wh_stats_item_fallback(qty: u32, elapsed: StdDuration) {
+    wh_stats_update(|s| {
+        if qty == 0 {
+            s.fb_zero += 1;
+        } else {
+            s.fb_nonzero += 1;
+        }
+        s.fb_us += elapsed.as_micros() as u64;
+    });
+}
+
+fn wh_stats_liquid_fallback(elapsed: StdDuration) {
+    wh_stats_update(|s| {
+        s.fb_liquid += 1;
+        s.fb_us += elapsed.as_micros() as u64;
+    });
+}
+
+fn wh_stats_snapshot_reused() {
+    wh_stats_update(|s| s.reused += 1);
+}
+
+/// One line per phase with activity; resets counters.
+fn wh_stats_flush() {
+    let stats = WH_STATS.with(|s| mem::take(&mut *s.borrow_mut()));
+    for (label, s) in [
+        ("sync-from", stats[WhPhase::SyncFrom as usize]),
+        ("sync-to", stats[WhPhase::SyncTo as usize]),
+        ("other", stats[WhPhase::Other as usize]),
+    ] {
+        if s.inv_reads == 0 && s.fb_zero + s.fb_nonzero + s.fb_liquid == 0 && s.reused == 0 {
+            continue;
+        }
+        wh_diag(format_compact!(
+            "api stats {label}: getInventory x{} rows={} {}us; getItemCount fallback x{} \
+             (zero={} nonzero={}) getLiquidAmount fallback x{} {}us; snapshot reused x{}",
+            s.inv_reads,
+            s.inv_rows,
+            s.inv_us,
+            s.fb_zero + s.fb_nonzero,
+            s.fb_zero,
+            s.fb_nonzero,
+            s.fb_liquid,
+            s.fb_us,
+            s.reused
+        ));
+    }
+}
+
 /// One-shot `getInventory` read with hybrid per-name fallback.
 ///
 /// DCS `getInventory` omits 0-qty and no-friendly-name SKUs (Hoggit / ED forum). Any name
@@ -404,9 +507,12 @@ impl WarehouseSnapshot {
         if let Some(q) = self.item_count(name.as_str()) {
             return Ok(q);
         }
-        warehouse
+        let t0 = Instant::now();
+        let q = warehouse
             .get_item_count(name.clone())
-            .with_context(|| format_compact!("fallback getItemCount {name}"))
+            .with_context(|| format_compact!("fallback getItemCount {name}"))?;
+        wh_stats_item_fallback(q, t0.elapsed());
+        Ok(q)
     }
 
     fn liquid_amount_or_fetch(
@@ -417,15 +523,19 @@ impl WarehouseSnapshot {
         if let Some(q) = self.liquids[typ as usize] {
             return Ok(q);
         }
-        warehouse
+        let t0 = Instant::now();
+        let q = warehouse
             .get_liquid_amount(typ)
-            .with_context(|| format_compact!("fallback getLiquidAmount {typ:?}"))
+            .with_context(|| format_compact!("fallback getLiquidAmount {typ:?}"))?;
+        wh_stats_liquid_fallback(t0.elapsed());
+        Ok(q)
     }
 }
 
 fn read_warehouse_snapshot(
     warehouse: &warehouse::Warehouse<'_>,
 ) -> Result<WarehouseSnapshot> {
+    let t0 = Instant::now();
     let inv = warehouse
         .get_inventory(None)
         .context("warehouse getInventory for snapshot")?;
@@ -453,6 +563,7 @@ fn read_warehouse_snapshot(
     let mut equipment_names: FxHashSet<String> = FxHashSet::default();
     equipment_names.extend(weapons.keys().cloned());
     equipment_names.extend(aircraft.keys().cloned());
+    wh_stats_inventory_read(weapons.len() + aircraft.len(), t0.elapsed());
     Ok(WarehouseSnapshot {
         weapons,
         aircraft,
@@ -3155,6 +3266,95 @@ impl Db {
         Ok(())
     }
 
+    /// AI logistics repair / shutdown: credit airframe to landing hub (same absolute set as player deslot).
+    pub(super) fn credit_ai_airframe_at_hub(
+        &mut self,
+        lua: MizLua,
+        land_oid: ObjectiveId,
+        typ_name: String,
+    ) -> Result<()> {
+        let id = maybe!(self.ephemeral.airbase_by_oid, land_oid, "airbase")?;
+        let wh = Airbase::get_instance(lua, &id)
+            .context("get airbase for ai airframe credit")?
+            .get_warehouse()
+            .context("get warehouse for ai airframe credit")?;
+        let land_dcs = wh
+            .get_item_count(typ_name.clone())
+            .context("ai airframe get_item_count")?;
+        let land_prev = self
+            .persisted
+            .objectives
+            .get(&land_oid)
+            .and_then(|o| o.warehouse.equipment.get(&typ_name))
+            .map(|i| i.stored)
+            .unwrap_or(0);
+        let target = land_prev.saturating_add(1);
+        wh.set_item(typ_name.clone(), target)
+            .context("ai airframe set_item")?;
+        {
+            let obj = objective_mut!(self, land_oid)?;
+            let inv = obj.warehouse.equipment.get_or_default_cow(typ_name.clone());
+            inv.stored = target;
+            if inv.capacity < target {
+                inv.capacity = target.max(1);
+            }
+        }
+        info!(
+            "ai airframe credit: set {typ_name} at {land_oid:?} to {target} (dcs_before={land_dcs} prev={land_prev})"
+        );
+        let due = Utc::now() + Duration::seconds(2);
+        self.ephemeral
+            .pending_deslot_airframe_fix
+            .push((due, land_oid, typ_name, target));
+        self.ephemeral.dirty();
+        Ok(())
+    }
+
+    /// AI logistics repair / shutdown: credit remaining internal fuel (kg) to landing hub.
+    pub(super) fn credit_ai_fuel_at_hub(
+        &mut self,
+        lua: MizLua,
+        land_oid: ObjectiveId,
+        liq: LiquidType,
+        kg: u32,
+    ) -> Result<()> {
+        if kg == 0 {
+            return Ok(());
+        }
+        let id = maybe!(self.ephemeral.airbase_by_oid, land_oid, "airbase")?;
+        let wh = Airbase::get_instance(lua, &id)
+            .context("get airbase for ai fuel credit")?
+            .get_warehouse()
+            .context("get warehouse for ai fuel credit")?;
+        let before = wh.get_liquid_amount(liq).unwrap_or(0);
+        let target = before.saturating_add(kg);
+        wh.set_liquid_amount(liq, target)
+            .context("ai fuel set_liquid_amount")?;
+        let tons_mode = {
+            let export = &*self.ephemeral.fowl_miz_export;
+            self.persisted
+                .objectives
+                .get(&land_oid)
+                .map(|obj| objective_liquids_stored_as_tons(export, obj))
+                .unwrap_or(false)
+        };
+        {
+            let obj = objective_mut!(self, land_oid)?;
+            let inv = obj.warehouse.liquids.get_or_default_cow(liq);
+            inv.stored = if tons_mode {
+                dcs_liquid_kg_to_fowl_tons(target)
+            } else {
+                target
+            };
+            if inv.capacity < inv.stored {
+                inv.capacity = inv.stored.max(1);
+            }
+        }
+        info!("ai fuel credit {liq:?} +{kg} kg at {land_oid:?} ({before} -> {target})");
+        self.ephemeral.dirty();
+        Ok(())
+    }
+
     /// Deferred pass: DCS returned stores on top of the Fowl credit -> clamp back down.
     pub(super) fn apply_deslot_weapon_clamp(
         &mut self,
@@ -4888,6 +5088,7 @@ impl Db {
                 LogiStage::Complete { last_tick: _ } => (),
                 LogiStage::SyncFromWarehouses { objectives } => match objectives.pop() {
                     Some(oid) => {
+                        let _phase = WhPhaseGuard::enter(WhPhase::SyncFrom);
                         let start_ts = Utc::now();
                         if let Err(e) = self.sync_warehouse_to_objective(lua, oid) {
                             if !warehouse_sync_skip(&e) {
@@ -4952,6 +5153,7 @@ impl Db {
                         self.update_supply_status()
                             .context("supply status after bootstrap")?;
                         self.ephemeral.logistics_stage = LogiStage::Complete { last_tick: ts };
+                        wh_stats_flush();
                     } else {
                         wh_diag("no transfers; balance hubs then sync-to DCS");
                         self.balance_logistics_hubs()?;
@@ -4973,14 +5175,20 @@ impl Db {
                         self.update_supply_status()
                             .context("supply status after logistics sync-to")?;
                         self.ephemeral.logistics_stage = LogiStage::Complete { last_tick: ts };
+                        wh_stats_flush();
                     }
                     Some(oid) => {
+                        let _phase = WhPhaseGuard::enter(WhPhase::SyncTo);
                         let start_ts = Utc::now();
+                        let mut reuse: Option<WarehouseSnapshot> = None;
                         // SyncFrom then merge: DCS absorb vs virtual OLO delivery.
                         if self.dynamic_cargo_enabled() {
                             let snap_eq = snapshot_equipment_stored(objective!(self, oid)?);
                             let snap_liq = snapshot_liquid_stored(objective!(self, oid)?);
-                            if let Err(e) = self.sync_warehouse_to_objective(lua, oid) {
+                            if let Err(e) =
+                                self.sync_warehouse_to_objective_keep_snapshot(lua, oid, &mut reuse)
+                            {
+                                reuse = None;
                                 if !warehouse_sync_skip(&e) {
                                     error!(
                                         "dynamic cargo SyncFrom before SyncTo {oid:?}: {e:?}"
@@ -4993,7 +5201,9 @@ impl Db {
                                 self.clamp_dynamic_cargo_checkout(oid);
                             }
                         }
-                        if let Err(e) = self.sync_objective_to_warehouse(lua, oid, true) {
+                        if let Err(e) =
+                            self.sync_objective_to_warehouse_with(lua, oid, true, reuse)
+                        {
                             if !warehouse_sync_skip(&e) {
                                 error!("failed to sync objective {oid} to warehouse {:?}", e)
                             }
@@ -6062,6 +6272,18 @@ impl Db {
         lua: MizLua<'lua>,
         oid: ObjectiveId,
     ) -> Result<(&mut Objective, warehouse::Warehouse<'lua>)> {
+        self.sync_warehouse_to_objective_keep_snapshot(lua, oid, &mut None)
+    }
+
+    /// `keep` is set only on the pure-read path (no DCS writes after the read), so the
+    /// caller may feed it to `sync_objective_to_warehouse_with` within the same call.
+    fn sync_warehouse_to_objective_keep_snapshot<'lua>(
+        &mut self,
+        lua: MizLua<'lua>,
+        oid: ObjectiveId,
+        keep: &mut Option<WarehouseSnapshot>,
+    ) -> Result<(&mut Objective, warehouse::Warehouse<'lua>)> {
+        *keep = None;
         if matches!(objective!(self, oid)?.kind, ObjectiveKind::Production) {
             debug!(
                 "warehouse sync skipped for production objective {}",
@@ -6218,6 +6440,7 @@ impl Db {
         {
             self.ephemeral.dirty();
         }
+        *keep = Some(snapshot);
         Ok((obj, warehouse))
     }
 
@@ -6227,6 +6450,17 @@ impl Db {
         lua: MizLua<'lua>,
         oid: ObjectiveId,
         use_transfer_credits: bool,
+    ) -> Result<(&mut Objective, warehouse::Warehouse<'lua>)> {
+        self.sync_objective_to_warehouse_with(lua, oid, use_transfer_credits, None)
+    }
+
+    /// `reuse`: snapshot from a pure-read SyncFrom in the same call; read fresh when `None`.
+    fn sync_objective_to_warehouse_with<'lua>(
+        &mut self,
+        lua: MizLua<'lua>,
+        oid: ObjectiveId,
+        use_transfer_credits: bool,
+        reuse: Option<WarehouseSnapshot>,
     ) -> Result<(&mut Objective, warehouse::Warehouse<'lua>)> {
         let resource_meta = self
             .warehouse_resource_meta_cache(lua)
@@ -6257,8 +6491,14 @@ impl Db {
         let owner = obj.owner;
         let export = Arc::clone(&self.ephemeral.fowl_miz_export);
         // One snapshot serves prune + sync_obj_to_warehouse; refresh only if prune mutated DCS.
-        let mut snapshot = read_warehouse_snapshot(&warehouse)
-            .context("warehouse snapshot for SyncTo prune")?;
+        let mut snapshot = match reuse {
+            Some(s) => {
+                wh_stats_snapshot_reused();
+                s
+            }
+            None => read_warehouse_snapshot(&warehouse)
+                .context("warehouse snapshot for SyncTo prune")?,
+        };
         let prune_mutated = prune_disallowed_dcs_weapon_stock(
             lua,
             &warehouse,

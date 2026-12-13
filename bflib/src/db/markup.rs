@@ -359,7 +359,8 @@ fn objective_stats_text(
     let get_idx = |val: u8| -> usize { (val as usize * 12 / 100).min(12) };
     let production = production_pct_for_display(cfg, persisted, obj);
     let lead = objective_stats_leading_newlines(obj, limited);
-    let hide_pct = cfg.hide_markup_numeric_percentages;
+    // Hide numeric % only for enemy view (`limited`).
+    let hide_pct = cfg.hide_markup_numeric_percentages && limited;
     match (&obj.kind, limited) {
         (ObjectiveKind::Production, true) => {
             format_compact!(

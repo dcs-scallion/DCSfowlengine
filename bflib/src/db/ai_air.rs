@@ -75,12 +75,9 @@ fn objective_has_land_aerodrome_hub(lua: MizLua, db: &Db, oid: ObjectiveId) -> b
 
 fn objective_is_heli_spawn_hub(lua: MizLua, db: &Db, obj: &Objective) -> bool {
     match &obj.kind {
-        // Temporary: FOB / ground DEP FARP / OLO pad airbases (DCS category 1) break AI
-        // spawn ("No heliport" / "No aerodrom 0 … spawn on land" → vanish). Keep AI heli
-        // on OAB + OLO with real land runway (category 0) + mobile ship FARPs. Do not
-        // re-enable pad hubs without the deferred pad-spawn fix.
-        ObjectiveKind::Airbase => true,
-        ObjectiveKind::Fob => false,
+        // Ground DEP FARP pads still banned (DCS category 1 spawn vanish). OFO re-enabled;
+        // pad slot / land quirks to harden next.
+        ObjectiveKind::Airbase | ObjectiveKind::Fob => true,
         ObjectiveKind::Farp { mobile: false, .. } => false,
         ObjectiveKind::Farp { mobile: true, .. } => true,
         ObjectiveKind::Logistics => objective_has_land_aerodrome_hub(lua, db, obj.id),
@@ -262,6 +259,10 @@ pub enum HubSelectMode {
     Spawn,
     /// RTB / bingo: nearest landable hub, no warehouse stock checks, no min mark distance.
     Landing,
+    /// AI opposition spawn: nearest suitable hub to mark, warehouse checks, no min-mark gap.
+    OppositionSpawn,
+    /// AI opposition RTB: nearest suitable hub, no warehouse / min-mark.
+    OppositionLanding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -410,6 +411,18 @@ pub struct AiAirState {
     /// Stuck RTB land recoveries pushed (behavior-based; not hub-name specific).
     #[serde(default)]
     pub rtb_land_recovery_count: u8,
+    /// LogisticsRepair: objective to repair (OPR may differ from land hub).
+    #[serde(default)]
+    pub repair_oid: Option<ObjectiveId>,
+    /// LogisticsRepair: warehouse / parking hub after landing.
+    #[serde(default)]
+    pub repair_land_oid: Option<ObjectiveId>,
+    /// LogisticsRepair: no pad at target → overfly deliver (paratroop-style), then RTB home.
+    #[serde(default)]
+    pub repair_overfly: bool,
+    /// LogisticsRepair: repair already queued (overfly); park only credits warehouse.
+    #[serde(default)]
+    pub repair_delivered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -926,6 +939,38 @@ fn hub_supports_ai_air(lua: MizLua, db: &Db, obj: &Objective, kind: AiPlaneKind)
     }
 }
 
+/// Opposition ambient/reactive: FW → OAB/OLO; heli → OAB/OLO/OFO.
+fn opposition_hub_ok(lua: MizLua, db: &Db, obj: &Objective, kind: AiPlaneKind) -> bool {
+    match kind {
+        AiPlaneKind::FixedWing => {
+            obj.is_airbase()
+                || obj.is_logistics()
+                || objective_has_airfield_hub(db, obj)
+        }
+        AiPlaneKind::Helicopter => {
+            obj.is_airbase()
+                || obj.is_logistics()
+                || matches!(obj.kind, ObjectiveKind::Fob)
+                || objective_has_land_aerodrome_hub(lua, db, obj.id)
+                || objective_has_operational_carrier(lua, db, obj)
+        }
+    }
+}
+
+fn hub_select_is_spawn(mode: HubSelectMode) -> bool {
+    matches!(
+        mode,
+        HubSelectMode::Spawn | HubSelectMode::OppositionSpawn
+    )
+}
+
+fn hub_select_is_opposition(mode: HubSelectMode) -> bool {
+    matches!(
+        mode,
+        HubSelectMode::OppositionSpawn | HubSelectMode::OppositionLanding
+    )
+}
+
 fn hub_candidate_filter<'a>(
     lua: MizLua<'a>,
     db: &'a Db,
@@ -939,6 +984,13 @@ fn hub_candidate_filter<'a>(
         }
         if matches!(obj.kind, ObjectiveKind::Production) {
             return None;
+        }
+        if hub_select_is_opposition(mode) {
+            return if opposition_hub_ok(lua, db, obj, kind) {
+                Some(obj)
+            } else {
+                None
+            };
         }
         if mode == HubSelectMode::Spawn && obj.threatened {
             let deployed_farp_hub = matches!(obj.kind, ObjectiveKind::Farp { .. })
@@ -2663,6 +2715,7 @@ fn free_slots_at_hub(
     needed: usize,
     claimed: &FxHashSet<(ObjectiveId, HubSlotKind, i64)>,
     except_group: Option<GroupId>,
+    allow_fob_heli: bool,
 ) -> Result<Vec<HubSlot>> {
     let mut claimed = claimed.clone();
     if let Ok(extra) = ground_occupied_hub_slots(lua, db, obj, side, except_group) {
@@ -2673,9 +2726,8 @@ fn free_slots_at_hub(
     let naval = objective_is_naval_carrier(db, obj);
     let mut pool = match kind {
         AiPlaneKind::Helicopter => {
-            // Skip ground helipad pads and OLO Invisible-FARP airbases (DCS category 1):
-            // parking there yields "No aerodrom 0 … spawn on land". Land runway only
-            // (category 0); naval = carrier deck.
+            // OAB/OLO with land runway (cat 0): parking. OFO: helipads. Naval: deck.
+            // Ground DEP FARP pads still skipped (spawn vanish).
             let mut helis = Vec::new();
             if objective_has_operational_carrier(lua, db, obj) {
                 if let Some(deck) = carrier_fallback_deck_slot(lua, db, obj)? {
@@ -2684,6 +2736,8 @@ fn free_slots_at_hub(
             }
             if !helis.is_empty() {
                 helis
+            } else if matches!(obj.kind, ObjectiveKind::Fob) && allow_fob_heli {
+                helipad_slots_for_heli_hub(lua, db, obj, side)?
             } else if matches!(obj.kind, ObjectiveKind::Airbase | ObjectiveKind::Logistics)
                 && objective_has_land_aerodrome_hub(lua, db, obj.id)
             {
@@ -2792,9 +2846,12 @@ pub(super) fn select_hub_for_ai(
     }
     let claimed = claimed_hub_slots(db);
     let mut failures: SmallVec<[CompactString; 8]> = smallvec![];
+    // OFO helipads for all hub modes (spawn/land/opposition).
+    let allow_fob_heli = true;
     let mut candidates: Vec<(f64, &Objective)> = hub_candidate_filter(lua, db, side, plane.kind, mode)
         .filter_map(|obj| {
             let raw_dist = hub_mark_dist_sq(lua, db, obj, side, plane.kind, mark_pos).ok()?;
+            // Classic Spawn keeps CAP mark clear of the airfield; opposition wants nearest.
             if mode == HubSelectMode::Spawn
                 && carrier_mark_priority_dist_sq(db, obj, mark_pos).is_none()
                 && raw_dist <= min_mark_hub_dist_sq(obj, plane.kind)
@@ -2809,7 +2866,7 @@ pub(super) fn select_hub_for_ai(
 
     for (dist_sq, obj) in candidates {
         let mut reason = Vec::new();
-        if mode == HubSelectMode::Spawn {
+        if hub_select_is_spawn(mode) {
             if !warehouse_has_airframes(lua, db, obj, &types, unit_count)? {
                 reason.push("insufficient airframes");
             }
@@ -2833,6 +2890,7 @@ pub(super) fn select_hub_for_ai(
             unit_count,
             &claimed,
             None,
+            allow_fob_heli,
         )?;
         if slots.len() < unit_count {
             reason.push("no free parking/helipad slots");
@@ -2849,7 +2907,10 @@ pub(super) fn select_hub_for_ai(
                     failures.join("; ")
                 );
             }
-            if mode == HubSelectMode::Landing {
+            if matches!(
+                mode,
+                HubSelectMode::Landing | HubSelectMode::OppositionLanding
+            ) {
                 log::info!(
                     "ai air landing hub {:?} for {} at {:.1} km",
                     obj.name,
@@ -2877,8 +2938,8 @@ pub(super) fn select_hub_for_ai(
     bail!(
         "no friendly base can {} {}: {}",
         match mode {
-            HubSelectMode::Spawn => "spawn",
-            HubSelectMode::Landing => "land",
+            HubSelectMode::Spawn | HubSelectMode::OppositionSpawn => "spawn",
+            HubSelectMode::Landing | HubSelectMode::OppositionLanding => "land",
         },
         plane.template,
         detail
@@ -5724,7 +5785,7 @@ fn ensure_rtb_inbound_task(
             "ai air {gid}: RTB land stuck {}s airborne -> force remove",
             (now - phase_since).num_seconds()
         );
-        db.delete_group(&gid)?;
+        delete_ai_air_group(db, lua, gid, false)?;
         return Ok(());
     }
     // Exceptional recovery: active task that never lands (any theatre/hub).
@@ -5956,6 +6017,7 @@ fn hub_slots_for_cycle_respawn(
         alive_count,
         &claimed,
         Some(gid),
+        false,
     ) {
         if slots.len() >= alive_count {
             return Ok(slots.into_iter().take(alive_count).collect());
@@ -6907,7 +6969,7 @@ pub(super) fn advance_ai_air(
     dcs_names = prune_alive_dcs_names(db, lua, gid, &dcs_names);
     if !flight_any_alive(lua, &dcs_names) {
         if duration_shutdown {
-            db.delete_group(&gid)?;
+            delete_ai_air_group(db, lua, gid, false)?;
             return Ok(());
         }
         if !group_has_live_persisted_units(db, gid) {
@@ -7965,7 +8027,7 @@ pub(super) fn advance_ai_air(
                         log::info!(
                             "ai air {gid}: one-shot/shutdown stopped on field -> removing from world"
                         );
-                        db.delete_group(&gid)?;
+                        delete_ai_air_group(db, lua, gid, true)?;
                     }
                 }
                 return Ok(());
@@ -8000,7 +8062,7 @@ pub(super) fn advance_ai_air(
                         .any(|n| group_in_air(lua, n).unwrap_or(false))
                 {
                     log::info!("ai air {gid}: one-shot/shutdown parked -> removing from world");
-                    db.delete_group(&gid)?;
+                    delete_ai_air_group(db, lua, gid, true)?;
                 }
             }
         }
@@ -8075,6 +8137,160 @@ fn spawn_home_objective(db: &Db, gid: GroupId) -> Option<ObjectiveId> {
     }
 }
 
+/// Land at the repair objective only. No divert — caller falls back to overfly.
+pub(super) fn try_logistics_repair_land_at_target(
+    lua: MizLua,
+    db: &Db,
+    side: Side,
+    repair_oid: ObjectiveId,
+    plane: &AiPlaneCfg,
+    unit_count: usize,
+) -> Result<HubPick> {
+    let n = unit_count.max(1);
+    let repair_obj = objective!(db, repair_oid)?;
+    if matches!(repair_obj.kind, ObjectiveKind::Production) {
+        bail!("OPR has no landing pad");
+    }
+    let hub = try_repair_land_pick_at_objective(lua, db, side, repair_oid, plane, n, None)?;
+    log::info!(
+        "logistics repair land hub {:?} (repair objective)",
+        repair_obj.name
+    );
+    Ok(hub)
+}
+
+/// Landing slots for repair delivery: includes FOB helipads (spawn-banned elsewhere).
+fn try_repair_land_pick_at_objective(
+    lua: MizLua,
+    db: &Db,
+    side: Side,
+    oid: ObjectiveId,
+    plane: &AiPlaneCfg,
+    unit_count: usize,
+    except: Option<GroupId>,
+) -> Result<HubPick> {
+    let obj = objective!(db, oid)?;
+    if obj.owner != side {
+        bail!("base not owned");
+    }
+    if matches!(plane.kind, AiPlaneKind::Helicopter)
+        && matches!(obj.kind, ObjectiveKind::Fob | ObjectiveKind::Farp { mobile: false, .. })
+    {
+        let claimed = claimed_hub_slots_excluding(db, except);
+        let mut slots = helipad_slots_for_heli_hub(lua, db, obj, side)?;
+        slots.retain(|s| !hub_slot_claimed(oid, s, &claimed));
+        if slots.len() < unit_count {
+            bail!("no free helipad slots at {}", obj.name);
+        }
+        slots.truncate(unit_count);
+        let airbase_id = hub_airbase_id(db, lua, oid)?;
+        return finish_hub_pick(lua, db, oid, slots, airbase_id);
+    }
+    try_hub_pick_at_objective(lua, db, side, oid, plane, unit_count, except)
+}
+
+/// Remove AI air group. When `deliver_repair`, LogisticsRepair credits warehouse + queues repair first.
+pub(super) fn delete_ai_air_group(
+    db: &mut Db,
+    lua: MizLua,
+    gid: GroupId,
+    deliver_repair: bool,
+) -> Result<()> {
+    if deliver_repair {
+        let (repair_oid, land_oid, player, side, dcs_names, overfly, delivered) = {
+            let group = group!(db, gid)?;
+            let DeployKind::Action {
+                ai_air,
+                player,
+                spec,
+                ..
+            } = &group.origin
+            else {
+                return db.delete_group(&gid);
+            };
+            if !matches!(spec.kind, ActionKind::LogisticsRepair(_)) {
+                return db.delete_group(&gid);
+            }
+            (
+                ai_air.repair_oid,
+                ai_air.repair_land_oid.or(ai_air.hub),
+                *player,
+                group.side,
+                dcs_spawn_names_for(db, gid)?,
+                ai_air.repair_overfly,
+                ai_air.repair_delivered,
+            )
+        };
+        // Credit warehouse at land/home hub always.
+        if let Some(land_oid) = land_oid {
+            for name in &dcs_names {
+                if let Err(e) = credit_one_ai_air_to_hub(db, lua, land_oid, name) {
+                    log::warn!("ai air {gid}: warehouse credit at {land_oid:?} failed: {e:#}");
+                }
+            }
+            if let Err(e) = db.sync_warehouse_to_objective(lua, land_oid) {
+                log::warn!("ai air {gid}: warehouse sync after repair credit failed: {e:#}");
+            }
+        }
+        // Land deliver: repair on park. Overfly: already repaired enroute — never remote.
+        if !overfly && !delivered {
+            if let Some(oid) = repair_oid {
+                if let Err(e) = db.repair_objective_id(oid, player, side) {
+                    log::warn!("ai air {gid}: repair at {oid:?} failed: {e:#}");
+                    db.ephemeral.msgs().panel_to_side(
+                        10,
+                        false,
+                        side,
+                        format_compact!("repair mission failed {e:?}"),
+                    );
+                }
+            }
+        }
+    }
+    if let Ok(group) = group_mut!(db, gid) {
+        if let DeployKind::Action { ai_air, .. } = &mut group.origin {
+            ai_air.repair_oid = None;
+            ai_air.repair_land_oid = None;
+            ai_air.repair_overfly = false;
+            ai_air.repair_delivered = false;
+        }
+    }
+    db.delete_group(&gid)
+}
+
+fn credit_one_ai_air_to_hub(
+    db: &mut Db,
+    lua: MizLua,
+    land_oid: ObjectiveId,
+    dcs_name: &str,
+) -> Result<()> {
+    let Ok(group) = Group::get_by_name(lua, dcs_name) else {
+        return Ok(());
+    };
+    if !group.is_exist()? {
+        return Ok(());
+    }
+    let unit = group.get_unit(1).context("ai repair credit unit")?;
+    if !unit.is_exist()? {
+        return Ok(());
+    }
+    let typ_name = unit.get_type_name()?;
+    let fuel_frac = unit.get_fuel().unwrap_or(0.).clamp(0., 1.);
+    let cap = spawn_fuel_kg_per_airframe(typ_name.as_str());
+    let fuel_kg = (f64::from(fuel_frac) * f64::from(cap)).round() as u32;
+    let liq = spawn_liquid_type(typ_name.as_str());
+    if let Err(e) = db.credit_ai_airframe_at_hub(lua, land_oid, typ_name) {
+        log::warn!("ai airframe credit at {land_oid:?}: {e:#}");
+    }
+    if let Err(e) = db.credit_deslot_weapons(lua, land_oid, &unit) {
+        log::warn!("ai weapon credit at {land_oid:?}: {e:#}");
+    }
+    if let Err(e) = db.credit_ai_fuel_at_hub(lua, land_oid, liq, fuel_kg) {
+        log::warn!("ai fuel credit at {land_oid:?}: {e:#}");
+    }
+    Ok(())
+}
+
 fn try_hub_pick_at_objective(
     lua: MizLua,
     db: &Db,
@@ -8098,6 +8314,7 @@ fn try_hub_pick_at_objective(
         unit_count,
         &claimed,
         except,
+        false,
     )?;
     if slots.len() < unit_count
         && objective_is_naval_carrier(db, obj)
@@ -8186,6 +8403,7 @@ pub(super) fn issue_rtb(
                         n,
                         &claimed,
                         Some(req.group),
+                        false,
                     )?;
                     if picked.len() < n {
                         bail!("no free slots at {}", obj.name);
@@ -8197,53 +8415,15 @@ pub(super) fn issue_rtb(
         }
         None => {
             let n = alive_ai_air_unit_count(db, req.group)?.max(1);
-            let home = spawn_home_objective(db, req.group);
-            let hub = if let Some(home_oid) = home {
-                match try_hub_pick_at_objective(
-                    lua,
-                    db,
-                    side,
-                    home_oid,
-                    &plane,
-                    n,
-                    Some(req.group),
-                ) {
-                    Ok(hub) => {
-                        log::info!(
-                            "ai air rtb {} -> hub {:?} (spawn home)",
-                            req.group,
-                            objective!(db, hub.oid)
-                                .map(|o| o.name.as_str())
-                                .unwrap_or("?")
-                        );
-                        hub
-                    }
-                    Err(e) => {
-                        log::info!(
-                            "ai air rtb {}: spawn home unavailable ({e:#}), picking nearest hub",
-                            req.group
-                        );
-                        let hub = select_hub_for_ai(
-                            lua,
-                            db,
-                            spctx,
-                            idx,
-                            side,
-                            pos,
-                            &plane,
-                            n,
-                            HubSelectMode::Landing,
-                            false,
-                        )?;
-                        log::info!(
-                            "ai air rtb {} -> hub {:?} (bingo/auto)",
-                            req.group,
-                            objective!(db, hub.oid).map(|o| o.name.as_str()).unwrap_or("?")
-                        );
-                        hub
-                    }
-                }
-            } else {
+            let system_flight = {
+                let group = group!(db, req.group)?;
+                matches!(
+                    &group.origin,
+                    DeployKind::Action { player: None, .. }
+                )
+            };
+            // Opposition / system: always nearest suitable hub (not spawn home).
+            if system_flight && req.duration_shutdown {
                 let hub = select_hub_for_ai(
                     lua,
                     db,
@@ -8253,17 +8433,83 @@ pub(super) fn issue_rtb(
                     pos,
                     &plane,
                     n,
-                    HubSelectMode::Landing,
+                    HubSelectMode::OppositionLanding,
                     false,
                 )?;
                 log::info!(
-                    "ai air rtb {} -> hub {:?} (bingo/auto)",
+                    "ai air rtb {} -> hub {:?} (opposition nearest)",
                     req.group,
                     objective!(db, hub.oid).map(|o| o.name.as_str()).unwrap_or("?")
                 );
                 hub
-            };
-            hub
+            } else {
+                let home = spawn_home_objective(db, req.group);
+                if let Some(home_oid) = home {
+                    match try_hub_pick_at_objective(
+                        lua,
+                        db,
+                        side,
+                        home_oid,
+                        &plane,
+                        n,
+                        Some(req.group),
+                    ) {
+                        Ok(hub) => {
+                            log::info!(
+                                "ai air rtb {} -> hub {:?} (spawn home)",
+                                req.group,
+                                objective!(db, hub.oid)
+                                    .map(|o| o.name.as_str())
+                                    .unwrap_or("?")
+                            );
+                            hub
+                        }
+                        Err(e) => {
+                            log::info!(
+                                "ai air rtb {}: spawn home unavailable ({e:#}), picking nearest hub",
+                                req.group
+                            );
+                            let hub = select_hub_for_ai(
+                                lua,
+                                db,
+                                spctx,
+                                idx,
+                                side,
+                                pos,
+                                &plane,
+                                n,
+                                HubSelectMode::Landing,
+                                false,
+                            )?;
+                            log::info!(
+                                "ai air rtb {} -> hub {:?} (bingo/auto)",
+                                req.group,
+                                objective!(db, hub.oid).map(|o| o.name.as_str()).unwrap_or("?")
+                            );
+                            hub
+                        }
+                    }
+                } else {
+                    let hub = select_hub_for_ai(
+                        lua,
+                        db,
+                        spctx,
+                        idx,
+                        side,
+                        pos,
+                        &plane,
+                        n,
+                        HubSelectMode::Landing,
+                        false,
+                    )?;
+                    log::info!(
+                        "ai air rtb {} -> hub {:?} (bingo/auto)",
+                        req.group,
+                        objective!(db, hub.oid).map(|o| o.name.as_str()).unwrap_or("?")
+                    );
+                    hub
+                }
+            }
         }
     };
     let refreshed_slots = refresh_hub_slots(lua, db, hub.oid, &hub.slots, plane.kind)?;

@@ -794,17 +794,18 @@ impl Ephemeral {
                     self.spawn_group(perf, persisted, idx, spctx, group, vec![])?;
                     if cache_billable {
                         if let Some(points) = self.cfg.points.as_ref() {
-                            if !points.troop_billable_ammo.is_empty() {
+                            if !points.deployables_billable_ammo.is_empty() {
                                 let n = super::cargo::count_group_billable_ammo(
                                     spctx.lua(),
                                     persisted,
-                                    &points.troop_billable_ammo,
+                                    &points.deployables_billable_ammo,
                                     &gid,
                                 );
                                 let grant_free =
                                     self.grant_free_billable_on_spawn.remove(&gid);
                                 if let Some(g) = persisted.groups.get_mut_cow(&gid) {
                                     g.full_billable_ammo = n;
+                                    g.billable_ammo_remaining = n;
                                     if grant_free {
                                         g.free_billable_ammo = n;
                                     }

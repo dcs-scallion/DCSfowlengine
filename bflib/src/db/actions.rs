@@ -44,10 +44,49 @@ use dcso3::{
 };
 use enumflags2::BitFlags;
 use fxhash::FxHashSet;
-use log::error;
+use log::{error, info};
 use rand::{Rng, thread_rng};
 use smallvec::{SmallVec, smallvec};
 use std::{cmp::max, f64, vec};
+
+fn force_plane_duration(kind: &mut ActionKind, secs: u32) {
+    let set = |p: &mut AiPlaneCfg| p.duration = Some(secs.max(60));
+    match kind {
+        ActionKind::Fighters(p)
+        | ActionKind::Attackers(p)
+        | ActionKind::Sead(p)
+        | ActionKind::Tanker(p)
+        | ActionKind::CruiseMissileSpawn(p)
+        | ActionKind::LogisticsRepair(p)
+        | ActionKind::LogisticsTransfer(p) => set(p),
+        ActionKind::Awacs(a) => set(&mut a.plane),
+        ActionKind::Bomber(b) => set(&mut b.plane),
+        ActionKind::Drone(d) => set(&mut d.plane),
+        ActionKind::Paratrooper(d) | ActionKind::Deployable(d) => {
+            if let Some(p) = d.plane.as_mut() {
+                set(p);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn plane_cfg_from_kind(kind: &ActionKind) -> Option<&AiPlaneCfg> {
+    match kind {
+        ActionKind::Fighters(p)
+        | ActionKind::Attackers(p)
+        | ActionKind::Sead(p)
+        | ActionKind::Tanker(p)
+        | ActionKind::CruiseMissileSpawn(p)
+        | ActionKind::LogisticsRepair(p)
+        | ActionKind::LogisticsTransfer(p) => Some(p),
+        ActionKind::Awacs(a) => Some(&a.plane),
+        ActionKind::Bomber(b) => Some(&b.plane),
+        ActionKind::Drone(d) => Some(&d.plane),
+        ActionKind::Paratrooper(d) | ActionKind::Deployable(d) => d.plane.as_ref(),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WithPos<T> {
@@ -616,19 +655,49 @@ impl Db {
                 )
                 .context("calling ai deployment")?,
             ActionArgs::Fighters(args) => self
-                .ai_fighters(perf, spctx, idx, side, ucid.clone(), name, cmd.action, args)
+                .ai_fighters(
+                    perf,
+                    spctx,
+                    idx,
+                    side,
+                    ucid.clone(),
+                    name,
+                    cmd.action,
+                    args,
+                    ai_air::HubSelectMode::Spawn,
+                )
                 .context("calling ai fighters")?,
             ActionArgs::FightersWaypoint(args) => self
                 .move_ai_fighters(spctx, side, ucid.clone(), args)
                 .context("moving ai fighters")?,
             ActionArgs::Attackers(args) => {
-                self.ai_attackers(perf, spctx, idx, side, ucid.clone(), name, cmd.action, args)?
+                self.ai_attackers(
+                    perf,
+                    spctx,
+                    idx,
+                    side,
+                    ucid.clone(),
+                    name,
+                    cmd.action,
+                    args,
+                    ai_air::HubSelectMode::Spawn,
+                )?
             }
             ActionArgs::AttackersWaypoint(args) => {
                 self.move_ai_attackers(spctx, side, ucid.clone(), args)?
             }
             ActionArgs::Sead(args) => {
-                self.ai_sead(perf, spctx, idx, side, ucid.clone(), name, cmd.action, args)?
+                self.ai_sead(
+                    perf,
+                    spctx,
+                    idx,
+                    side,
+                    ucid.clone(),
+                    name,
+                    cmd.action,
+                    args,
+                    ai_air::HubSelectMode::Spawn,
+                )?
             }
             ActionArgs::SeadWaypoint(args) => {
                 self.move_ai_sead(spctx, side, ucid.clone(), args)?
@@ -710,6 +779,77 @@ impl Db {
             .entry(cmd.name.clone())
             .or_default() += 1;
         Ok(())
+    }
+
+    /// System-started AI wave for `ai_opposition`: no points, no player limit,
+    /// no `require_enemy_online`. Forces a finite `duration` so the flight
+    /// one-shots (start → RTB → end) instead of cycling forever.
+    pub fn start_opposition_action(
+        &mut self,
+        perf: &mut PerfInner,
+        spctx: &SpawnCtx,
+        idx: &MizIndex,
+        side: Side,
+        action_name: &str,
+        pos: Vector2,
+        wave_duration_secs: u32,
+    ) -> Result<GroupId> {
+        self.check_actions_allowed()?;
+        let mut action = self
+            .ephemeral
+            .cfg
+            .actions
+            .get(&side)
+            .and_then(|a| a.get(action_name))
+            .cloned()
+            .ok_or_else(|| anyhow!("ai_opposition: no action {action_name} for {side:?}"))?;
+        if !action.enabled {
+            bail!("ai_opposition: action {action_name} is disabled");
+        }
+        force_plane_duration(&mut action.kind, wave_duration_secs);
+        let plane = plane_cfg_from_kind(&action.kind)
+            .ok_or_else(|| anyhow!("ai_opposition: {action_name} is not an air action"))?
+            .clone();
+        let name = String::from(action_name);
+        let gid = match &action.kind {
+            ActionKind::Fighters(_) => self.ai_fighters(
+                perf,
+                spctx,
+                idx,
+                side,
+                None,
+                name,
+                action,
+                WithPos { pos, cfg: plane },
+                ai_air::HubSelectMode::OppositionSpawn,
+            )?,
+            ActionKind::Attackers(_) => self.ai_attackers(
+                perf,
+                spctx,
+                idx,
+                side,
+                None,
+                name,
+                action,
+                WithPos { pos, cfg: plane },
+                ai_air::HubSelectMode::OppositionSpawn,
+            )?,
+            ActionKind::Sead(_) => self.ai_sead(
+                perf,
+                spctx,
+                idx,
+                side,
+                None,
+                name,
+                action,
+                WithPos { pos, cfg: plane },
+                ai_air::HubSelectMode::OppositionSpawn,
+            )?,
+            _ => bail!("ai_opposition: unsupported action kind for {action_name}"),
+        }
+        .ok_or_else(|| anyhow!("ai_opposition: spawn returned no group"))?;
+        info!("ai_opposition: spawned {action_name} for {side:?} as {gid:?}");
+        Ok(gid)
     }
 
     pub(super) fn respawn_action(
@@ -1095,6 +1235,7 @@ impl Db {
             },
             None,
             BitFlags::empty(),
+            ai_air::HubSelectMode::Spawn,
             move |db, gid, pos| {
                 db.drone_mission(
                     side,
@@ -1175,6 +1316,7 @@ impl Db {
         name: String,
         action: Action,
         args: WithPos<AiPlaneCfg>,
+        hub_mode: ai_air::HubSelectMode,
     ) -> Result<Option<GroupId>> {
         Ok(Some(self.add_and_spawn_ai_air(
             perf,
@@ -1188,6 +1330,7 @@ impl Db {
             &args,
             None,
             BitFlags::empty(),
+            hub_mode,
             move |db, gid, pos| {
                 db.ai_fighters_mission(
                     side,
@@ -1384,6 +1527,7 @@ impl Db {
         name: String,
         action: Action,
         args: WithPos<AiPlaneCfg>,
+        hub_mode: ai_air::HubSelectMode,
     ) -> Result<Option<GroupId>> {
         Ok(Some(self.add_and_spawn_ai_air(
             perf,
@@ -1397,6 +1541,7 @@ impl Db {
             &args,
             None,
             BitFlags::empty(),
+            hub_mode,
             move |db, group, pos| {
                 db.ai_attackers_mission(
                     side,
@@ -1422,6 +1567,7 @@ impl Db {
         name: String,
         action: Action,
         args: WithPos<AiPlaneCfg>,
+        hub_mode: ai_air::HubSelectMode,
     ) -> Result<Option<GroupId>> {
         Ok(Some(self.add_and_spawn_ai_air(
             perf,
@@ -1435,6 +1581,7 @@ impl Db {
             &args,
             None,
             BitFlags::empty(),
+            hub_mode,
             move |db, group, pos| {
                 db.ai_sead_mission(
                     side,
@@ -1660,6 +1807,7 @@ impl Db {
             &args,
             None,
             BitFlags::empty(),
+            ai_air::HubSelectMode::Spawn,
             move |db, gid, pos| {
                 db.tanker_mission(
                     side,
@@ -1715,6 +1863,7 @@ impl Db {
             &args,
             None,
             BitFlags::empty(),
+            ai_air::HubSelectMode::Spawn,
             move |db, gid, pos| {
                 db.cruise_missile_mission(
                     side,
@@ -1763,6 +1912,7 @@ impl Db {
                 },
                 Some(args.pos),
                 BitFlags::empty(),
+                ai_air::HubSelectMode::Spawn,
                 |db, gid, _pos| db.ai_point_to_point_mission(gid),
             )?,
         ))
@@ -1807,6 +1957,7 @@ impl Db {
             },
             Some(to),
             BitFlags::empty(),
+            ai_air::HubSelectMode::Spawn,
             |db, gid, _pos| db.ai_point_to_point_mission(gid),
         )?))
     }
@@ -1822,8 +1973,35 @@ impl Db {
         action: Action,
         args: WithObj<AiPlaneCfg>,
     ) -> Result<Option<GroupId>> {
-        let pos = objective!(self, args.oid)?.zone.pos();
-        Ok(Some(self.add_and_spawn_ai_air(
+        let lua = spctx.lua();
+        let repair_oid = args.oid;
+        let unit_count = {
+            let tpl = spctx.get_template_ref(idx, GroupKind::Any, side, &args.cfg.template)?;
+            tpl.group.units()?.len()
+        };
+        let repair_pos = objective!(self, repair_oid)?.zone.pos();
+        // Land at target pad when possible; otherwise overfly (paratroop-style), never divert.
+        let land_at_target = ai_air::try_logistics_repair_land_at_target(
+            lua,
+            self,
+            side,
+            repair_oid,
+            &args.cfg,
+            unit_count,
+        )
+        .ok();
+        let overfly = land_at_target.is_none();
+        if overfly {
+            info!(
+                "logistics repair {:?}: no pad at target -> overfly deliver + RTB home",
+                objective!(self, repair_oid).map(|o| o.name.as_str()).unwrap_or("?")
+            );
+        }
+        let destination = Some(match &land_at_target {
+            Some(hub) => ai_air::hub_zone_pos(self, hub.oid)?,
+            None => repair_pos,
+        });
+        let gid = self.add_and_spawn_ai_air(
             perf,
             spctx,
             idx,
@@ -1833,13 +2011,24 @@ impl Db {
             action,
             0.,
             &WithPos {
-                pos,
+                pos: repair_pos,
                 cfg: args.cfg.clone(),
             },
-            Some(pos),
+            destination,
             BitFlags::empty(),
+            ai_air::HubSelectMode::Spawn,
             |db, gid, _pos| db.ai_point_to_point_mission(gid),
-        )?))
+        )?;
+        {
+            let group = group_mut!(self, gid)?;
+            if let DeployKind::Action { ai_air, .. } = &mut group.origin {
+                ai_air.repair_oid = Some(repair_oid);
+                ai_air.repair_land_oid = land_at_target.map(|h| h.oid);
+                ai_air.repair_overfly = overfly;
+                ai_air.repair_delivered = false;
+            }
+        }
+        Ok(Some(gid))
     }
 
     fn ai_deploy(
@@ -1870,6 +2059,7 @@ impl Db {
                 },
                 Some(args.pos),
                 BitFlags::empty(),
+                ai_air::HubSelectMode::Spawn,
                 |db, gid, _pos| db.ai_point_to_point_mission(gid),
             )?)),
             None => {
@@ -2108,6 +2298,7 @@ impl Db {
             },
             Some(tgt),
             BitFlags::empty(),
+            ai_air::HubSelectMode::Spawn,
             |db, gid, _pos| db.ai_point_to_point_mission(gid),
         )?))
     }
@@ -2125,6 +2316,7 @@ impl Db {
         args: &WithPos<AiPlaneCfg>,
         destination: Option<Vector2>,
         tags: BitFlags<UnitTag>,
+        hub_mode: ai_air::HubSelectMode,
         gen_mission: impl FnOnce(&mut Db, GroupId, Vector2) -> Result<Vec<MissionPoint<'lua>>> + 'static,
     ) -> Result<GroupId> {
         let lua = spctx.lua();
@@ -2143,7 +2335,7 @@ impl Db {
             args.pos,
             &args.cfg,
             unit_count,
-            ai_air::HubSelectMode::Spawn,
+            hub_mode,
             require_full_calcm_loadout,
         )?;
         let hub_pos = ai_air::hub_zone_pos(self, hub.oid)?;
@@ -2205,6 +2397,10 @@ impl Db {
                 drone_orbit_engaged: false,
                 rehydrate_fail_streak: 0,
                 rtb_land_recovery_count: 0,
+                repair_oid: None,
+                repair_land_oid: None,
+                repair_overfly: false,
+                repair_delivered: false,
             },
             owner_lock_released: false,
         };
@@ -2343,6 +2539,7 @@ impl Db {
             },
             None,
             UnitTag::AWACS.into(),
+            ai_air::HubSelectMode::Spawn,
             move |db, gid, pos| {
                 db.awacs_mission(
                     side,
@@ -2899,7 +3096,19 @@ impl Db {
         if dist > 5_000. {
             bail!("no friendly objective near drop off point")
         }
-        let oid = obj.id;
+        self.repair_objective_id(obj.id, ucid, side)
+    }
+
+    pub(super) fn repair_objective_id(
+        &mut self,
+        oid: ObjectiveId,
+        ucid: Option<Ucid>,
+        side: Side,
+    ) -> Result<()> {
+        let obj = objective!(self, oid)?;
+        if obj.owner != side {
+            bail!("objective not owned by side")
+        }
         let name = obj.name.clone();
         let can_logi = obj.can_queue_logi_repair_crate();
         let spawnable_ok = obj.spawnable_logi_repaired;
@@ -3226,7 +3435,9 @@ impl Db {
 
         let mut to_delete: SmallVec<[GroupId; 4]> = smallvec![];
         let mut to_bomb: SmallVec<[(BomberCfg, Vector2, Side); 2]> = smallvec![];
-        let mut to_repair: SmallVec<[(Vector2, Option<Ucid>, Side); 2]> = smallvec![];
+        let mut to_repair_land: SmallVec<[(GroupId, Option<ObjectiveId>, Side); 2]> = smallvec![];
+        let mut to_repair_overfly: SmallVec<[(GroupId, ObjectiveId, Option<Ucid>, Side); 2]> =
+            smallvec![];
         let mut to_transfer: SmallVec<[(Vector2, Vector2, Option<Ucid>, Side); 2]> = smallvec![];
         let mut to_deploy: SmallVec<[(Vector2, String, Side, Ucid); 2]> = smallvec![];
         let mut to_paratroop: SmallVec<[(Vector2, String, Side, Ucid, ObjectiveId); 2]> =
@@ -3260,6 +3471,7 @@ impl Db {
                 rtb,
                 player,
                 origin,
+                ai_air,
                 ..
             } = &mut group.origin
             {
@@ -3288,11 +3500,32 @@ impl Db {
                     }
                     ActionKind::Rtb | ActionKind::Start | ActionKind::Status | ActionKind::Rearm => (),
                     ActionKind::LogisticsRepair(_) => {
-                        if let Some(target) = *destination {
-                            if at_dest!(group, target, 800.) {
+                        if ai_air.repair_delivered {
+                            // Already delivered (overfly); ignore further dest checks.
+                        } else if let Some(target) = *destination {
+                            // Wait until OnMission so spawn-at-same-hub cannot instant-complete.
+                            if !matches!(
+                                ai_air.phase,
+                                ai_air::AiAirPhase::OnMission
+                            ) {
+                                // skip
+                            } else if ai_air.repair_overfly {
+                                if at_dest!(group, target, 1_500.) {
+                                    let oid = ai_air.repair_oid;
+                                    destination.take();
+                                    if let Some(oid) = oid {
+                                        to_repair_overfly.push((
+                                            group.id,
+                                            oid,
+                                            *player,
+                                            group.side,
+                                        ));
+                                    }
+                                }
+                            } else if at_dest!(group, target, 8_000.) {
+                                let land_oid = ai_air.repair_land_oid.or(ai_air.hub);
                                 destination.take();
-                                to_repair.push((target, *player, group.side));
-                                to_delete.push(group.id);
+                                to_repair_land.push((group.id, land_oid, group.side));
                             }
                         }
                     }
@@ -3400,14 +3633,59 @@ impl Db {
                 error!("bomb targets failed {e:?}")
             }
         }
-        for (target, ucid, side) in to_repair {
-            if let Err(e) = self.repair_target(target, ucid, side) {
+        for (gid, land_oid, side) in to_repair_land {
+            if let Err(e) = ai_air::issue_rtb(
+                self,
+                lua,
+                &spctx,
+                idx,
+                side,
+                ai_air::RtbRequest {
+                    group: gid,
+                    hub: land_oid,
+                    hold: false,
+                    preserve_mission_kind: true,
+                    duration_shutdown: true,
+                },
+            ) {
+                error!("logistics repair land RTB {gid}: {e:?}");
+            }
+        }
+        for (gid, repair_oid, ucid, side) in to_repair_overfly {
+            if let Err(e) = self.repair_objective_id(repair_oid, ucid, side) {
                 self.ephemeral.msgs().panel_to_side(
                     10,
                     false,
                     side,
                     format_compact!("repair mission failed {e:?}"),
                 );
+                continue;
+            }
+            let home = match self.persisted.groups.get_mut_cow(&gid) {
+                Some(group) => match &mut group.origin {
+                    DeployKind::Action { ai_air, origin, .. } => {
+                        ai_air.repair_delivered = true;
+                        *origin
+                    }
+                    _ => None,
+                },
+                None => continue,
+            };
+            if let Err(e) = ai_air::issue_rtb(
+                self,
+                lua,
+                &spctx,
+                idx,
+                side,
+                ai_air::RtbRequest {
+                    group: gid,
+                    hub: home,
+                    hold: false,
+                    preserve_mission_kind: true,
+                    duration_shutdown: true,
+                },
+            ) {
+                error!("logistics repair overfly RTB {gid}: {e:?}");
             }
         }
         for (src, target, ucid, side) in to_transfer {

@@ -47,6 +47,7 @@ use dcso3::{
     airbase::Airbase,
     coalition::Side,
     degrees_to_radians,
+    lfs::Lfs,
     net::{Net, PlayerId, Ucid},
     object::DcsObject,
     perf::Perf as ApiPerf,
@@ -1513,7 +1514,7 @@ pub(crate) fn query_objective_details(ctx: &Context, name: &str) -> Result<Objec
     })
 }
 
-pub(crate) fn query_campaign_state(ctx: &Context) -> CampaignState {
+pub(crate) fn query_campaign_state(lua: MizLua, ctx: &Context) -> CampaignState {
     let mut objectives_by_side: HashMap<std::string::String, usize> = HashMap::new();
     let mut players_by_side: HashMap<std::string::String, usize> = HashMap::new();
     let mut points_by_side: HashMap<std::string::String, i64> = HashMap::new();
@@ -1555,6 +1556,56 @@ pub(crate) fn query_campaign_state(ctx: &Context) -> CampaignState {
         }
     };
 
+    // Each Lua probe tolerates failure — missing field is better than a dead RPC.
+    let (mission_date, mission_tod_secs, mission_elapsed_days) =
+        match crate::db::discord_map::mission_clock(lua) {
+            Ok(clock) => (
+                Some(clock.date.format("%Y-%m-%d").to_string()),
+                Some(clock.tod_secs),
+                Some(clock.elapsed_days),
+            ),
+            Err(e) => {
+                log::warn!("query_campaign_state: mission_clock failed: {e:?}");
+                (None, None, None)
+            }
+        };
+
+    let (balancing_blue, balancing_red) = match crate::dcs_coalition_side_counts(lua, ctx) {
+        Ok((online_red, online_blue)) => {
+            let (b, r) = crate::db::discord_map::balancing_points_display(
+                &ctx.db.ephemeral.cfg,
+                online_red,
+                online_blue,
+            );
+            (Some(b), Some(r))
+        }
+        Err(e) => {
+            log::warn!("query_campaign_state: side counts failed: {e:?}");
+            (None, None)
+        }
+    };
+
+    let (carriers_blue, carriers_red) =
+        match crate::db::discord_map::count_spawned_ship_carriers(lua, &ctx.db) {
+            Ok((red, blue)) => (Some(blue), Some(red)),
+            Err(e) => {
+                log::warn!("query_campaign_state: carrier count failed: {e:?}");
+                (None, None)
+            }
+        };
+
+    let dcs_version = {
+        let writedir = match Lfs::singleton(lua).and_then(|lfs| lfs.writedir()) {
+            Ok(wd) => PathBuf::from(wd.as_str()),
+            Err(e) => {
+                log::warn!("query_campaign_state: writedir failed: {e:?}");
+                PathBuf::new()
+            }
+        };
+        let v = dcs_product_version(lua, &writedir);
+        if v.is_empty() { None } else { Some(v) }
+    };
+
     CampaignState {
         objectives_by_side,
         players_by_side,
@@ -1565,6 +1616,14 @@ pub(crate) fn query_campaign_state(ctx: &Context) -> CampaignState {
         production_red,
         weather_preset_count,
         weather_preset_index,
+        mission_date,
+        mission_tod_secs,
+        mission_elapsed_days,
+        balancing_blue,
+        balancing_red,
+        carriers_blue,
+        carriers_red,
+        dcs_version,
     }
 }
 
@@ -1842,7 +1901,7 @@ pub(super) fn run_admin_commands(ctx: &mut Context, lua: MizLua) -> Result<Admin
                 Err(e) => reply_err!("failed to query objective: {e:?}"),
             },
             AdminCommand::QueryCampaignState => {
-                let state = query_campaign_state(ctx);
+                let state = query_campaign_state(lua, ctx);
                 match serde_json::to_string(&state) {
                     Ok(json) => replies.push(NetIdxValue::from(json)),
                     Err(e) => reply_err!("failed to serialize campaign state: {e:?}"),

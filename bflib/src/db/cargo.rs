@@ -25,7 +25,10 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use bfprotocols::{
-    cfg::{CargoConfig, Crate, Deployable, DeployableKind, LifeType, LimitEnforceTyp, Troop, Vehicle},
+    cfg::{
+        CargoConfig, Crate, Deployable, DeployableKind, LifeType, LimitEnforceTyp, Troop, UnitTag,
+        Vehicle,
+    },
     db::{
         group::GroupId,
         objective::{ObjectiveId, ObjectiveKind},
@@ -66,12 +69,27 @@ pub(crate) fn round_ammo_points_charge(cost: u32, amount: u32, full: u32) -> i32
     ((amount as f32) * (cost as f32) / (full as f32)).round() as i32
 }
 
-/// Billable match on `typeName` only (exact or `weapons.shells.<key>`).
-fn ammo_typename_in_allowlist(type_name: &str, allow: &FxHashSet<String>) -> bool {
+/// Allowlist match on typeName or displayName (exact, `*.key`, or `key (` / `key ` prefix).
+pub(crate) fn ammo_name_in_allowlist(name: &str, allow: &FxHashSet<String>) -> bool {
+    if name.is_empty() {
+        return false;
+    }
     allow.iter().any(|a| {
         let a = a.as_str();
-        type_name == a || type_name.ends_with(format_compact!(".{a}").as_str())
+        name == a
+            || name.ends_with(format_compact!(".{a}").as_str())
+            || name.starts_with(format_compact!("{a} ").as_str())
+            || name.starts_with(format_compact!("{a}(").as_str())
+            || name.starts_with(format_compact!("{a} (").as_str())
     })
+}
+
+fn ammo_entry_billable(
+    typ: &str,
+    display: &str,
+    allow: &FxHashSet<String>,
+) -> bool {
+    ammo_name_in_allowlist(typ, allow) || ammo_name_in_allowlist(display, allow)
 }
 
 pub(crate) fn count_group_billable_ammo(
@@ -94,7 +112,7 @@ pub(crate) fn count_group_billable_ammo(
         return 0;
     };
     let mut total = 0u32;
-    let mut seen: SmallVec<[CompactString; 8]> = SmallVec::new();
+    let mut seen: SmallVec<[CompactString; 12]> = SmallVec::new();
     for unit in units {
         let Ok(unit) = unit else {
             continue;
@@ -102,28 +120,50 @@ pub(crate) fn count_group_billable_ammo(
         if !unit.is_exist().unwrap_or(false) {
             continue;
         }
+        let unit_typ = unit
+            .get_type_name()
+            .ok()
+            .map(|s| CompactString::from(s.as_str()))
+            .unwrap_or_default();
         let Ok(ammo_seq) = unit.get_ammo() else {
+            if seen.len() < 12 {
+                seen.push(format_compact!("{unit_typ}:getAmmo_err"));
+            }
             continue;
         };
         for ammo in ammo_seq {
             let Ok(ammo) = ammo else {
                 continue;
             };
-            let Ok(typ) = ammo.type_name() else {
-                continue;
-            };
+            let typ = ammo
+                .type_name()
+                .ok()
+                .map(|s| CompactString::from(s.as_str()))
+                .unwrap_or_default();
+            let disp = ammo
+                .display_name()
+                .ok()
+                .map(|s| CompactString::from(s.as_str()))
+                .unwrap_or_default();
             let n = ammo.count().unwrap_or(0);
-            if seen.len() < 8 && !seen.iter().any(|s| s.as_str() == typ.as_str()) {
-                seen.push(format_compact!("{typ}x{n}"));
+            if seen.len() < 12 {
+                let label = if disp.is_empty() || disp.as_str() == typ.as_str() {
+                    format_compact!("{unit_typ}|{typ}x{n}")
+                } else {
+                    format_compact!("{unit_typ}|{typ}/{disp}x{n}")
+                };
+                if !seen.iter().any(|s| s.as_str() == label.as_str()) {
+                    seen.push(label);
+                }
             }
-            if ammo_typename_in_allowlist(typ.as_str(), allow) {
+            if ammo_entry_billable(typ.as_str(), disp.as_str(), allow) {
                 total = total.saturating_add(n);
             }
         }
     }
     if total == 0 && !seen.is_empty() {
         warn!(
-            "billable ammo: gid={gid:?} matched 0; seen getAmmo types [{}]",
+            "billable ammo: gid={gid:?} matched 0; seen getAmmo [{}]",
             seen.join(", ")
         );
     }
@@ -2981,6 +3021,7 @@ impl Db {
                         let g = group_mut!(self, gid)?;
                         g.full_billable_ammo = 0;
                         g.free_billable_ammo = 0;
+                        g.billable_ammo_remaining = 0;
                     }
                     // Rearm crate already paid for a full magazine — grant free on respawn.
                     self.ephemeral.grant_free_billable_on_spawn.insert(gid);
@@ -3699,7 +3740,84 @@ impl Db {
         let Some(points) = self.ephemeral.cfg.points.as_ref() else {
             return 0;
         };
-        count_group_billable_ammo(lua, &self.persisted, &points.troop_billable_ammo, gid)
+        count_group_billable_ammo(lua, &self.persisted, &points.deployables_billable_ammo, gid)
+    }
+
+    /// Grimes: ground ammo logistics influence ~200 m (Ural/M818/KAMAZ/ammo depot).
+    const AMMO_REARM_RADIUS_M: f64 = 200.;
+
+    fn logistics_is_fuel_only(typ: &str) -> bool {
+        let t = typ.to_ascii_lowercase();
+        t.contains("tanker") || t.contains("fuel") || t.contains("atz-") || t.contains("m978")
+    }
+
+    /// Same-coalition Logistics unit/static within ammo-truck radius (persisted pos, no Lua).
+    pub(crate) fn group_near_ammo_rearm_source(&self, gid: &GroupId) -> Result<bool> {
+        let side = group!(self, gid)?.side;
+        let center = self.group_center(gid)?;
+        let r2 = Self::AMMO_REARM_RADIUS_M * Self::AMMO_REARM_RADIUS_M;
+        for unit in self.persisted.units.into_iter().map(|(_, u)| u) {
+            if unit.dead || unit.side != side {
+                continue;
+            }
+            if !unit.tags.0.contains(UnitTag::Logistics) {
+                continue;
+            }
+            if Self::logistics_is_fuel_only(unit.typ.as_str()) {
+                continue;
+            }
+            let d = unit.pos - center;
+            if d.dot(&d) <= r2 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// DCS has no isRearming API; refuse JTAC fire while incomplete ammo near ammo logistics.
+    pub(crate) fn ensure_artillery_not_rearming(
+        &self,
+        lua: MizLua,
+        gid: &GroupId,
+    ) -> Result<()> {
+        let full = group!(self, gid)?.full_billable_ammo;
+        if full == 0 {
+            return Ok(());
+        }
+        let live = self.count_group_billable_ammo_live(lua, gid);
+        let remaining = group!(self, gid)?.billable_ammo_remaining;
+        let incomplete = live < full;
+        let hidden_estimate = live == 0 && remaining > 0;
+        if !(incomplete || hidden_estimate) {
+            return Ok(());
+        }
+        if !self.group_near_ammo_rearm_source(gid)? {
+            return Ok(());
+        }
+        bail!("Artillery Abort: {gid} is rearming ammunition.");
+    }
+
+    /// Billable rounds the group can still fire (live getAmmo, else remaining estimate).
+    pub(crate) fn artillery_rounds_available(&mut self, lua: MizLua, gid: &GroupId) -> Result<u32> {
+        let live = self.count_group_billable_ammo_live(lua, gid);
+        let group = group_mut!(self, gid)?;
+        if live > 0 {
+            if live != group.billable_ammo_remaining {
+                group.billable_ammo_remaining = live;
+                self.ephemeral.dirty();
+            }
+            return Ok(live);
+        }
+        // getAmmo often omits mortar HE: use remaining. Seed once from full while free mag remains
+        // (upgrade path where remaining was never written).
+        if group.billable_ammo_remaining == 0
+            && group.full_billable_ammo > 0
+            && group.free_billable_ammo > 0
+        {
+            group.billable_ammo_remaining = group.full_billable_ammo;
+            self.ephemeral.dirty();
+        }
+        Ok(group.billable_ammo_remaining)
     }
 
     pub(crate) fn ensure_full_billable_ammo(
@@ -3719,6 +3837,9 @@ impl Db {
                 && current < group.full_billable_ammo)
         {
             group.full_billable_ammo = current;
+            if current > group.billable_ammo_remaining {
+                group.billable_ammo_remaining = current;
+            }
             self.ephemeral.dirty();
         }
         Ok(group.full_billable_ammo)
@@ -3749,20 +3870,29 @@ impl Db {
             );
             return Ok(());
         }
-        let current = self.count_group_billable_ammo_live(lua, gid);
-        let fired = ordered.min(current);
+        let available = self.artillery_rounds_available(lua, gid)?;
+        let fired = ordered.min(available);
+        if fired == 0 {
+            info!(
+                "jtac arty charge 0 rounds gid={gid:?} available={available} ordered={ordered}"
+            );
+            return Ok(());
+        }
         let free_avail = group!(self, gid)?.free_billable_ammo;
         let free_used = fired.min(free_avail);
         let paid_fired = fired.saturating_sub(free_used);
-        if free_used > 0 {
+        {
             let g = group_mut!(self, gid)?;
-            g.free_billable_ammo = g.free_billable_ammo.saturating_sub(free_used);
+            if free_used > 0 {
+                g.free_billable_ammo = g.free_billable_ammo.saturating_sub(free_used);
+            }
+            g.billable_ammo_remaining = g.billable_ammo_remaining.saturating_sub(fired);
             self.ephemeral.dirty();
         }
         let charge = round_ammo_points_charge(cost, paid_fired, full);
         if charge <= 0 {
             info!(
-                "jtac arty charge 0 gid={gid:?} cost={cost} full={full} current={current} ordered={ordered} free_used={free_used}"
+                "jtac arty charge 0 pts gid={gid:?} cost={cost} full={full} available={available} ordered={ordered} free_used={free_used}"
             );
             return Ok(());
         }

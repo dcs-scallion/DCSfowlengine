@@ -94,6 +94,9 @@ pub struct Persisted {
     /// DEP groups awaiting delayed repair/rearm respawn.
     #[serde(default)]
     pub pending_repair_respawn: MapM<GroupId, PendingRepairRespawn>,
+    /// Ambient + reactive AI opposition waves / budgets (survive round restart).
+    #[serde(default)]
+    pub ai_opposition: crate::ai_opposition::AiOppositionState,
 }
 
 impl Persisted {
