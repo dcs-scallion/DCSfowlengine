@@ -116,6 +116,9 @@ miz/Scenarios/**/base.miz
 !miz/Scenarios/**/sample*/base.miz
 # Local PG1985 campaign — keep off GitHub
 miz/Scenarios/80s/PG1985-SARH/
+# Decade mission-source dump — local only (filename with or without .txt)
+miz/Scenarios/*/mission-source
+miz/Scenarios/*/mission-source.txt
 # Mission CFG JSON lives on the DCS host / backup — do not push updates (history may still have older copies)
 miz/**/*_CFG
 *.7z
