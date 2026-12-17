@@ -5329,6 +5329,9 @@ impl Db {
     }
 
     pub(super) fn compute_supplier(&self, obj: &Objective) -> Result<Option<ObjectiveId>> {
+        let naval_mobile = matches!(obj.kind, ObjectiveKind::Farp { mobile: true, .. });
+        let skip_pocket = naval_mobile || obj.is_ground_dep_farp();
+        let obj_pos = obj.zone.pos();
         Ok(self
             .persisted
             .logistics_hubs
@@ -5336,22 +5339,31 @@ impl Db {
             .fold(Ok::<_, anyhow::Error>(None), |acc, id| {
                 let logi = objective!(self, id)?;
                 if obj.logistics_detached || logi.owner != obj.owner {
-                    acc
-                } else {
-                    let dist =
-                        na::distance_squared(&obj.zone.pos().into(), &logi.zone.pos().into());
-                    match acc {
-                        Err(e) => Err(e),
-                        Ok(None) => Ok(Some((dist, *id))),
-                        Ok(Some((pdist, _))) if dist < pdist => Ok(Some((dist, *id))),
-                        Ok(Some((dist, id))) => Ok(Some((dist, id))),
-                    }
+                    return acc;
+                }
+                if naval_mobile && !logi.logistics_port {
+                    return acc;
+                }
+                if !skip_pocket
+                    && !self
+                        .ephemeral
+                        .supply_linked(obj_pos, logi.zone.pos(), obj.owner)
+                {
+                    return acc;
+                }
+                let dist = na::distance_squared(&obj_pos.into(), &logi.zone.pos().into());
+                match acc {
+                    Err(e) => Err(e),
+                    Ok(None) => Ok(Some((dist, *id))),
+                    Ok(Some((pdist, _))) if dist < pdist => Ok(Some((dist, *id))),
+                    Ok(Some((dist, id))) => Ok(Some((dist, id))),
                 }
             })?
             .map(|(_, id)| id))
     }
 
     pub fn setup_supply_lines(&mut self) -> Result<()> {
+        self.ephemeral.sync_front_line(&self.persisted);
         clear_virtual_resupply_efficiency_cache(&mut self.ephemeral.hub_delivery_efficiency);
         let mut suppliers: SmallVec<[(ObjectiveId, Option<ObjectiveId>); 64]> = smallvec![];
         for (oid, obj) in &self.persisted.objectives {

@@ -116,6 +116,7 @@ impl Db {
         }
         let id = ObjectiveId::new();
         let mut logistics_detached = false;
+        let mut logistics_port = false;
         let mut production_capacity = 0u16;
         for pr in zone.properties()? {
             let pr = pr?;
@@ -127,6 +128,18 @@ impl Db {
                     logistics_detached = false;
                 } else {
                     bail!("invalid value of LOGISTICS_DETACHED {v}")
+                }
+            } else if &*pr.key == "LOGISTICS_PORT" {
+                if !matches!(kind, ObjectiveKind::Logistics) {
+                    bail!("LOGISTICS_PORT is only valid on OLO* zones");
+                }
+                let v = pr.value.to_ascii_lowercase();
+                if &*v == "true" {
+                    logistics_port = true;
+                } else if &*v == "false" {
+                    logistics_port = false;
+                } else {
+                    bail!("invalid value of LOGISTICS_PORT {v}")
                 }
             } else if pr.key.eq_ignore_ascii_case("capacity") {
                 production_capacity = pr
@@ -191,6 +204,7 @@ impl Db {
             warehouse: Warehouse::default(),
             points: 0,
             logistics_detached,
+            logistics_port,
             last_activate: DateTime::<Utc>::default(),
             // initialized by load
             threat_pos3: Vector3::default(),

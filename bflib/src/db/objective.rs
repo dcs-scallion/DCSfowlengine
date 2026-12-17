@@ -558,6 +558,9 @@ pub struct Objective {
     pub(super) zone: Zone,
     #[serde(default)]
     pub(super) logistics_detached: bool,
+    /// ME zone property `LOGISTICS_PORT=true` — may supply naval mobile FARPs.
+    #[serde(default)]
+    pub(super) logistics_port: bool,
     #[serde(default)]
     pub points: i32,
     #[serde(skip)]
@@ -1608,6 +1611,7 @@ impl Db {
         self.ephemeral.remove_objective_markup(oid);
         self.ephemeral.stat(Stat::ObjectiveDestroyed { id: *oid });
         self.ephemeral.dirty();
+        self.sync_carrier_last_stand();
         Ok(())
     }
 
@@ -1804,6 +1808,7 @@ impl Db {
             threatened: false,
             warehouse: Warehouse::default(),
             logistics_detached: false,
+            logistics_port: false,
             points: 0,
             last_threatened_ts: now,
             last_change_ts: now,
@@ -2997,6 +3002,119 @@ impl Db {
         cap
     }
 
+    /// Land hubs (AB/FOB/LO) and naval carriers owned by Blue/Red.
+    fn side_land_and_carrier_counts(&self) -> [(Side, u32, u32); 2] {
+        let mut blue_land = 0u32;
+        let mut blue_car = 0u32;
+        let mut red_land = 0u32;
+        let mut red_car = 0u32;
+        for (_, obj) in &self.persisted.objectives {
+            match &obj.kind {
+                ObjectiveKind::Airbase | ObjectiveKind::Fob | ObjectiveKind::Logistics => {
+                    match obj.owner {
+                        Side::Blue => blue_land += 1,
+                        Side::Red => red_land += 1,
+                        Side::Neutral => {}
+                    }
+                }
+                ObjectiveKind::Farp { mobile: true, .. } => match obj.owner {
+                    Side::Blue => blue_car += 1,
+                    Side::Red => red_car += 1,
+                    Side::Neutral => {}
+                },
+                ObjectiveKind::Farp { mobile: false, .. } | ObjectiveKind::Production => {}
+            }
+        }
+        [
+            (Side::Blue, blue_land, blue_car),
+            (Side::Red, red_land, red_car),
+        ]
+    }
+
+    fn coalition_panel_name(side: Side) -> &'static str {
+        match side {
+            Side::Red => "Red coalition",
+            Side::Blue => "Blue coalition",
+            Side::Neutral => "Neutral",
+        }
+    }
+
+    /// Enter / clear carrier last stand from current objective ownership.
+    pub fn sync_carrier_last_stand(&mut self) {
+        let Some(n) = self.ephemeral.cfg.carrier_last_stand_rounds_effective() else {
+            return;
+        };
+        let round = self.persisted.carrier_last_stand.round;
+        if round == 0 {
+            return;
+        }
+        let counts = self.side_land_and_carrier_counts();
+        let active = self.persisted.carrier_last_stand.side;
+
+        if let Some(side) = active {
+            let (land, car) = counts
+                .iter()
+                .find(|(s, _, _)| *s == side)
+                .map(|(_, l, c)| (*l, *c))
+                .unwrap_or((0, 0));
+            if land > 0 {
+                self.persisted.carrier_last_stand.side = None;
+                self.persisted.carrier_last_stand.started_round = 0;
+                self.ephemeral.dirty();
+                self.ephemeral.msgs().panel_to_all(
+                    30,
+                    true,
+                    format_compact!(
+                        "{} secured a ground objective. Carrier last stand cancelled.",
+                        Self::coalition_panel_name(side)
+                    ),
+                );
+                return;
+            }
+            if car == 0 {
+                self.persisted.carrier_last_stand.side = None;
+                self.persisted.carrier_last_stand.started_round = 0;
+                self.ephemeral.dirty();
+                return;
+            }
+            return;
+        }
+
+        for (side, land, car) in counts {
+            if land == 0 && car > 0 {
+                let deadline = round.saturating_add(n);
+                self.persisted.carrier_last_stand.side = Some(side);
+                self.persisted.carrier_last_stand.started_round = round;
+                self.ephemeral.dirty();
+                self.ephemeral.msgs().panel_to_all(
+                    60,
+                    true,
+                    format_compact!(
+                        "{} holds only carrier(s). Last stand: capture a ground objective by the end of round {deadline} (current round {round}, +{n} more) or lose.",
+                        Self::coalition_panel_name(side)
+                    ),
+                );
+                break;
+            }
+        }
+    }
+
+    /// If last stand deadline passed, return the losing side.
+    fn carrier_last_stand_expired_loser(&self) -> Option<Side> {
+        let n = self.ephemeral.cfg.carrier_last_stand_rounds_effective()?;
+        let st = &self.persisted.carrier_last_stand;
+        let side = st.side?;
+        if st.round == 0 || st.started_round == 0 {
+            return None;
+        }
+        let deadline = st.started_round.saturating_add(n);
+        if st.round > deadline {
+            Some(side)
+        } else {
+            None
+        }
+    }
+
     pub fn check_victory(&mut self, now: DateTime<Utc>) -> Option<Side> {
         self.ephemeral.cfg.auto_reset.and_then(|vc| {
             if let Some((vts, side)) = self.ephemeral.victory {
@@ -3005,22 +3123,55 @@ impl Db {
                 if elapsed >= delay {
                     return Some(side);
                 } else {
-                    let side_name = match side {
-                        Side::Red => "Red coalition",
-                        Side::Blue => "Blue coalition",
-                        Side::Neutral => "Neutral",
-                    };
                     let secs_left = (delay - elapsed).num_seconds().max(0);
                     self.ephemeral.msgs().panel_to_all(
                         10,
                         true,
                         format_compact!(
-                            "{side_name} has won. The server will reset in {secs_left}s"
+                            "{} has won. The server will reset in {secs_left}s",
+                            Self::coalition_panel_name(side)
                         ),
                     );
                     return None;
                 }
             }
+
+            self.sync_carrier_last_stand();
+
+            if let Some(loser) = self.carrier_last_stand_expired_loser() {
+                let winner = loser.opposite();
+                self.persisted.carrier_last_stand.side = None;
+                self.persisted.carrier_last_stand.started_round = 0;
+                self.ephemeral.victory = Some((now, winner));
+                self.ephemeral.dirty();
+                self.ephemeral.msgs().panel_to_all(
+                    60,
+                    true,
+                    format_compact!(
+                        "{} failed carrier last stand. {} has won.",
+                        Self::coalition_panel_name(loser),
+                        Self::coalition_panel_name(winner)
+                    ),
+                );
+                return None;
+            }
+
+            if let Some(side) = self.persisted.carrier_last_stand.side {
+                if let Some(n) = self.ephemeral.cfg.carrier_last_stand_rounds_effective() {
+                    let started = self.persisted.carrier_last_stand.started_round;
+                    let round = self.persisted.carrier_last_stand.round;
+                    let deadline = started.saturating_add(n);
+                    self.ephemeral.msgs().panel_to_all(
+                        10,
+                        true,
+                        format_compact!(
+                            "{} carrier last stand: capture a ground objective by end of round {deadline} (now round {round}, +{n} from start).",
+                            Self::coalition_panel_name(side)
+                        ),
+                    );
+                }
+            }
+
             let VictoryCondition::MapOwned { fraction } = vc.condition;
             let (blue, red, neutral, total) = self.persisted.objectives.into_iter().fold(
                 (0., 0., 0., 0.),
@@ -3238,6 +3389,7 @@ impl Db {
                 }
                 Err(e) => error!("spawn ctx after capture for static realign: {e:?}"),
             }
+            self.sync_carrier_last_stand();
         }
         Ok(actually_captured)
     }

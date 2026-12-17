@@ -423,6 +423,34 @@ impl Db {
     }
 
     pub fn campaign_on_mission_start(&mut self, _lua: MizLua, resumed: bool) -> Result<()> {
+        if self.ephemeral.cfg.auto_reset.is_some() {
+            if resumed {
+                if self.persisted.carrier_last_stand.round == 0 {
+                    // Pre-feature save: seed from campaign_stats rounds, then this restart.
+                    self.persisted.carrier_last_stand.round = self
+                        .persisted
+                        .campaign_stats
+                        .campaign_rounds
+                        .saturating_add(1)
+                        .max(1);
+                } else {
+                    self.persisted.carrier_last_stand.round = self
+                        .persisted
+                        .carrier_last_stand
+                        .round
+                        .saturating_add(1);
+                }
+            } else {
+                self.persisted.carrier_last_stand =
+                    crate::db::persisted::CarrierLastStand {
+                        round: 1,
+                        ..Default::default()
+                    };
+            }
+            self.ephemeral.dirty();
+            self.sync_carrier_last_stand();
+        }
+
         if !self.campaign_stats_active() {
             return Ok(());
         }

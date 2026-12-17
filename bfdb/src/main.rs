@@ -2170,14 +2170,24 @@ async fn api_profile(
         }));
     }
 
-    let squadron = task::block_in_place(|| db.squadrons().active_for_ucid(&ucid_s))?
-        .map(|(sq, mem)| {
-            serde_json::json!({
-                "squadron": crate::squadrons::SquadronStore::public_summary(&sq),
-                "joined_at": mem.joined_at.to_rfc3339(),
-                "is_commander": sq.commander_ucid == ucid_s,
-            })
-        });
+    let squadron = task::block_in_place(|| {
+        let Some((sq, mem)) = db.squadrons().active_for_ucid(&ucid_s)? else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        // Solo squadrons may not keep an icon (lazy cleanup for older uploads).
+        let _ = db.squadrons().clear_icon_if_undersized(&sq.id);
+        let sq = db
+            .squadrons()
+            .get(&sq.id)?
+            .unwrap_or(sq);
+        let member_count = db.squadrons().members(&sq.id)?.len();
+        Ok(Some(serde_json::json!({
+            "squadron": crate::squadrons::SquadronStore::public_summary(&sq),
+            "joined_at": mem.joined_at.to_rfc3339(),
+            "is_commander": sq.commander_ucid == ucid_s,
+            "member_count": member_count,
+        })))
+    })?;
     let pending_join_squadron_ids: Vec<String> = task::block_in_place(|| {
         db.squadrons()
             .pending_join_squadron_ids_for_ucid(&ucid_s)
@@ -2562,12 +2572,16 @@ async fn api_squadron_clear_icon(
     })).map_err(anyhow::Error::from)?))
 }
 
-/// GET /api/squadron-members — active membership map for pilot list icons (keyed by public pilot id)
+/// GET /api/squadron-members — active membership map for pilot list icons (keyed by public pilot id).
+/// Only squadrons with at least 2 members are included (solo “squadrons” stay profile-only).
 async fn api_squadron_members(db: StatsDb) -> std::result::Result<impl warp::Reply, Error> {
     let list = task::block_in_place(|| db.squadrons().list(false))?;
     let mut map = serde_json::Map::new();
     for sq in list {
         let members = task::block_in_place(|| db.squadrons().members(&sq.id))?;
+        if members.len() < 2 {
+            continue;
+        }
         let summary = crate::squadrons::SquadronStore::public_summary(&sq);
         for m in members {
             if let Ok(ucid) = m.ucid.parse::<dcso3::net::Ucid>() {

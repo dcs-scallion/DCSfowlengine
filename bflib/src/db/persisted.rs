@@ -42,6 +42,20 @@ pub struct PendingRepairRespawn {
     pub helo_rearm: bool,
 }
 
+/// Carrier-only last stand (persists across mission reloads).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CarrierLastStand {
+    /// Campaign round counter (bumped on each resumed mission start when auto_reset).
+    #[serde(default)]
+    pub round: u32,
+    /// Side that owns only naval carriers and no AB/FOB/LO.
+    #[serde(default)]
+    pub side: Option<Side>,
+    /// Round when last stand began (inclusive).
+    #[serde(default)]
+    pub started_round: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Persisted {
     pub groups: Map<GroupId, SpawnedGroup>,
@@ -97,6 +111,9 @@ pub struct Persisted {
     /// Ambient + reactive AI opposition waves / budgets (survive round restart).
     #[serde(default)]
     pub ai_opposition: crate::ai_opposition::AiOppositionState,
+    /// Carrier-only last stand deadline (survives round restart).
+    #[serde(default)]
+    pub carrier_last_stand: CarrierLastStand,
 }
 
 impl Persisted {

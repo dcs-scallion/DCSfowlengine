@@ -632,6 +632,10 @@ impl Ephemeral {
         self.front_line.sync(&self.cfg, persisted, &mut self.msgs)
     }
 
+    pub(super) fn supply_linked(&self, a: Vector2, b: Vector2, side: Side) -> bool {
+        self.front_line.supply_linked(a, b, side)
+    }
+
     pub(crate) fn front_line_map_quads(&self) -> &[super::front_line::FrontLineMapQuad] {
         self.front_line.map_quads()
     }

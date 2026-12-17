@@ -153,6 +153,9 @@ impl SquadronStore {
         if sq.commander_ucid != actor_ucid {
             bail!("only the commander can set the icon");
         }
+        if self.members(id)?.len() < 2 {
+            bail!("squadron icon requires at least 2 members");
+        }
         validate_png(png)?;
         let stored = prepare_icon_png(png)?;
         validate_png(&stored)?;
@@ -169,6 +172,22 @@ impl SquadronStore {
         sq.icon_png = None;
         self.squadrons.insert(&id.to_string(), &sq)?;
         Ok(sq)
+    }
+
+    /// Drop stored icon when the squadron falls below 2 active members.
+    pub fn clear_icon_if_undersized(&self, id: &Uuid) -> Result<()> {
+        if self.members(id)?.len() >= 2 {
+            return Ok(());
+        }
+        let Some(mut sq) = self.get(id)? else {
+            return Ok(());
+        };
+        if sq.dissolved_at.is_some() || sq.icon_png.is_none() {
+            return Ok(());
+        }
+        sq.icon_png = None;
+        self.squadrons.insert(&id.to_string(), &sq)?;
+        Ok(())
     }
 
     pub fn request_join(&self, id: &Uuid, ucid: &str) -> Result<JoinRequest> {
@@ -271,9 +290,11 @@ impl SquadronStore {
             self.dissolve_inner(&mut sq)?;
             return Ok("dissolved");
         }
+        let sid = mem.squadron_id;
         mem.left_at = Some(Utc::now());
         self.history.insert(&Uuid::new_v4().to_string(), &mem)?;
         let _ = self.active_member.remove(&ucid.to_string());
+        self.clear_icon_if_undersized(&sid)?;
         Ok("left")
     }
 
@@ -298,6 +319,7 @@ impl SquadronStore {
         mem.left_at = Some(Utc::now());
         self.history.insert(&Uuid::new_v4().to_string(), &mem)?;
         let _ = self.active_member.remove(&target_ucid.to_string());
+        self.clear_icon_if_undersized(id)?;
         Ok(())
     }
 

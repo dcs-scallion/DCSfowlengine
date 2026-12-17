@@ -67,6 +67,8 @@ fn default_cap_probability() -> f64 {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AmbientMissionKind {
     Barcap,
+    /// Carrier BARCAP: naval dynamic FARP spawn/RTB only.
+    NavyBarcap,
     Sead,
     /// Fixed-wing attack / strike (usually `Attackers`).
     Strike,
@@ -78,7 +80,46 @@ pub enum AmbientMissionKind {
 
 impl AmbientMissionKind {
     pub fn is_offense(self) -> bool {
-        !matches!(self, Self::Barcap)
+        !matches!(self, Self::Barcap | Self::NavyBarcap)
+    }
+
+    pub fn is_carrier_barcap(self) -> bool {
+        matches!(self, Self::NavyBarcap)
+    }
+}
+
+/// Spawn / RTB hub class for ambient missions.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AmbientHubKind {
+    /// OAB / OLO (and current opposition land hubs). Default.
+    #[default]
+    Land,
+    /// Naval dynamic FARP (mobile ship pad) only — carrier BARCAP.
+    Carrier,
+}
+
+/// DCS ME AI skill for ambient opposition flight members.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AmbientAiSkill {
+    Average,
+    Good,
+    High,
+    /// Historical default when key omitted (older CFGs).
+    #[default]
+    Excellent,
+    Random,
+}
+
+impl AmbientAiSkill {
+    /// String written to ME/unit `skill` (Hoggit `addGroup`).
+    pub fn as_dcs(self) -> &'static str {
+        match self {
+            Self::Average => "Average",
+            Self::Good => "Good",
+            Self::High => "High",
+            Self::Excellent => "Excellent",
+            Self::Random => "Random",
+        }
     }
 }
 
@@ -90,6 +131,12 @@ pub struct AmbientMissionCfg {
     pub action: String,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// Land (default) or carrier-only hubs. Carrier is for navy BARCAP templates.
+    #[serde(default)]
+    pub hub: AmbientHubKind,
+    /// AI skill applied to each flight member at spawn / cycle respawn.
+    #[serde(default)]
+    pub skill: AmbientAiSkill,
 }
 
 fn default_weight() -> u32 {

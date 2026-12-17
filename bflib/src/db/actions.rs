@@ -31,8 +31,8 @@ use dcso3::{
     centroid2d, change_heading,
     coalition::Side,
     controller::{
-        ActionTyp, AiOption, AlarmState, AltType, Command, GroundOption, MissionPoint,
-        OrbitPattern, PointType, Task, TurnMethod, VehicleFormation,
+        ActionTyp, AiOption, AirOption, AirReactionToThreat, AirRoe, AlarmState, AltType, Command,
+        GroundOption, MissionPoint, OrbitPattern, PointType, Task, TurnMethod, VehicleFormation,
     },
     env::miz::{GroupKind, MizIndex},
     group::Group,
@@ -665,6 +665,8 @@ impl Db {
                     cmd.action,
                     args,
                     ai_air::HubSelectMode::Spawn,
+                    None,
+                    None,
                 )
                 .context("calling ai fighters")?,
             ActionArgs::FightersWaypoint(args) => self
@@ -681,6 +683,8 @@ impl Db {
                     cmd.action,
                     args,
                     ai_air::HubSelectMode::Spawn,
+                    None,
+                    None,
                 )?
             }
             ActionArgs::AttackersWaypoint(args) => {
@@ -697,6 +701,8 @@ impl Db {
                     cmd.action,
                     args,
                     ai_air::HubSelectMode::Spawn,
+                    None,
+                    None,
                 )?
             }
             ActionArgs::SeadWaypoint(args) => {
@@ -793,6 +799,9 @@ impl Db {
         action_name: &str,
         pos: Vector2,
         wave_duration_secs: u32,
+        hub_mode: ai_air::HubSelectMode,
+        prefer_hub: Option<ObjectiveId>,
+        ai_skill: Option<&str>,
     ) -> Result<GroupId> {
         self.check_actions_allowed()?;
         let mut action = self
@@ -821,7 +830,9 @@ impl Db {
                 name,
                 action,
                 WithPos { pos, cfg: plane },
-                ai_air::HubSelectMode::OppositionSpawn,
+                hub_mode,
+                prefer_hub,
+                ai_skill,
             )?,
             ActionKind::Attackers(_) => self.ai_attackers(
                 perf,
@@ -832,7 +843,9 @@ impl Db {
                 name,
                 action,
                 WithPos { pos, cfg: plane },
-                ai_air::HubSelectMode::OppositionSpawn,
+                hub_mode,
+                prefer_hub,
+                ai_skill,
             )?,
             ActionKind::Sead(_) => self.ai_sead(
                 perf,
@@ -843,13 +856,72 @@ impl Db {
                 name,
                 action,
                 WithPos { pos, cfg: plane },
-                ai_air::HubSelectMode::OppositionSpawn,
+                hub_mode,
+                prefer_hub,
+                ai_skill,
             )?,
             _ => bail!("ai_opposition: unsupported action kind for {action_name}"),
         }
         .ok_or_else(|| anyhow!("ai_opposition: spawn returned no group"))?;
         info!("ai_opposition: spawned {action_name} for {side:?} as {gid:?}");
         Ok(gid)
+    }
+
+    /// Reactive opposition: move attack/orbit mark to a new threat position and re-push
+    /// from the flight's current position (engage stays active on the new route).
+    pub fn retarget_opposition_air_mark(
+        &mut self,
+        spctx: &SpawnCtx,
+        gid: GroupId,
+        mark: Vector2,
+    ) -> Result<()> {
+        let lua = spctx.lua();
+        let (side, phase, duration_shutdown, names) = {
+            let group = group!(self, gid)?;
+            let DeployKind::Action { ai_air, .. } = &group.origin else {
+                bail!("ai_opposition retarget: {gid:?} not an action group");
+            };
+            (
+                group.side,
+                ai_air.phase,
+                ai_air.duration_shutdown,
+                ai_air::dcs_spawn_names_for(self, gid)?,
+            )
+        };
+        if duration_shutdown || !matches!(phase, ai_air::AiAirPhase::OnMission) {
+            bail!("ai_opposition retarget: {gid:?} not on-mission");
+        }
+        let spawn_pos = ai_air::flight_center_pos(lua, &names)?;
+        let args = WithPosAndGroup {
+            cfg: (),
+            pos: mark,
+            group: gid,
+        };
+        let mission = {
+            let group = group!(self, gid)?;
+            let DeployKind::Action { spec, .. } = &group.origin else {
+                bail!("ai_opposition retarget: {gid:?} not an action group");
+            };
+            match &spec.kind {
+                ActionKind::Attackers(_) => {
+                    self.ai_attackers_mission(side, None, spawn_pos, args)?
+                }
+                ActionKind::Fighters(_) => {
+                    self.ai_fighters_mission(side, None, spawn_pos, args)?
+                }
+                ActionKind::Sead(_) => self.ai_sead_mission(side, None, spawn_pos, args)?,
+                _ => bail!("ai_opposition retarget: unsupported kind for {gid:?}"),
+            }
+        };
+        self.set_ai_mission(spctx, gid, mission, true)?;
+        {
+            let group = group_mut!(self, gid)?;
+            if let DeployKind::Action { ai_air, .. } = &mut group.origin {
+                ai_air.last_airborne_task_push = Some(Utc::now());
+            }
+        }
+        self.ephemeral.dirty();
+        Ok(())
     }
 
     pub(super) fn respawn_action(
@@ -1236,6 +1308,8 @@ impl Db {
             None,
             BitFlags::empty(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             move |db, gid, pos| {
                 db.drone_mission(
                     side,
@@ -1267,7 +1341,7 @@ impl Db {
                 Attribute::Helicopters,
                 Attribute::AttackHelicopters,
             ],
-            max_dist: Some(30_000.),
+            max_dist: Some(50_000.),
             max_dist_enabled: None,
             no_target_types: None,
             priority: None,
@@ -1317,6 +1391,8 @@ impl Db {
         action: Action,
         args: WithPos<AiPlaneCfg>,
         hub_mode: ai_air::HubSelectMode,
+        prefer_hub: Option<ObjectiveId>,
+        ai_skill: Option<&str>,
     ) -> Result<Option<GroupId>> {
         Ok(Some(self.add_and_spawn_ai_air(
             perf,
@@ -1331,6 +1407,8 @@ impl Db {
             None,
             BitFlags::empty(),
             hub_mode,
+            prefer_hub,
+            ai_skill,
             move |db, gid, pos| {
                 db.ai_fighters_mission(
                     side,
@@ -1434,35 +1512,63 @@ impl Db {
         spawn_pos: Vector2,
         args: WithPosAndGroup<()>,
     ) -> Result<Vec<MissionPoint<'lua>>> {
-        let main_task = Task::EngageTargets {
+        let sead_engage = Task::EngageTargets {
             target_types: vec![
-                // Radar-guided SAM systems
-                Attribute::SAM_SR,      // SAM Search Radar
-                Attribute::SAM_TR,      // SAM Tracking Radar
-                Attribute::SAM_LL,      // SAM Launcher
-                Attribute::SAM_CC,      // SAM Command Center
-                Attribute::SR_SAM,      // Short Range SAM
-                Attribute::MR_SAM,      // Medium Range SAM
-                Attribute::LR_SAM,      // Long Range SAM
-                Attribute::SAMElements, // SAM elements
-                Attribute::SAM,         // General SAM
-                Attribute::SAMRelated,  // SAM related
-                Attribute::AirDefence,  // Air Defence
-                Attribute::ArmedAirDefence, // Armed Air Defence
-                Attribute::AirDefenceVehicles, // Air Defence vehicles
-                // EWR (Early Warning Radar) systems
-                Attribute::EWR,         // Early Warning Radar
-                // Static and Mobile AAA that might have radar
-                Attribute::StaticAAA,   // Static AAA
-                Attribute::MobileAAA,   // Mobile AAA
+                Attribute::SAM_SR,
+                Attribute::SAM_TR,
+                Attribute::SAM_LL,
+                Attribute::SAM_CC,
+                Attribute::SR_SAM,
+                Attribute::MR_SAM,
+                Attribute::LR_SAM,
+                Attribute::SAMElements,
+                Attribute::SAM,
+                Attribute::SAMRelated,
+                Attribute::AirDefence,
+                Attribute::ArmedAirDefence,
+                Attribute::AirDefenceVehicles,
+                Attribute::EWR,
+                Attribute::StaticAAA,
+                Attribute::MobileAAA,
             ],
-            max_dist: Some(15_000.), // Same range as Attackers
+            max_dist: Some(30_000.),
             max_dist_enabled: None,
             no_target_types: None,
-            priority: None,
+            priority: Some(0),
             preset_key: None,
         };
-        let init_task = Task::ComboTask(vec![main_task.clone()]);
+        // Self-defense vs fighters/helos (secondary to SEAD).
+        let air_defend = Task::EngageTargets {
+            target_types: vec![
+                Attribute::Fighters,
+                Attribute::MultiroleFighters,
+                Attribute::BattleAirplanes,
+                Attribute::Battleplanes,
+                Attribute::Helicopters,
+                Attribute::AttackHelicopters,
+            ],
+            max_dist: Some(50_000.),
+            max_dist_enabled: None,
+            no_target_types: None,
+            priority: Some(1),
+            preset_key: None,
+        };
+        let opts = [
+            Task::WrappedOption(AiOption::Air(AirOption::Roe(AirRoe::WeaponFree))),
+            Task::WrappedOption(AiOption::Air(AirOption::ReactionOnThreat(
+                AirReactionToThreat::AllowAbortMission,
+            ))),
+        ];
+        let sead_combo = {
+            let mut v = vec![sead_engage.clone(), air_defend.clone()];
+            v.extend(opts.clone());
+            Task::ComboTask(v)
+        };
+        let orbit_tasks = {
+            let mut v = vec![sead_engage, air_defend];
+            v.extend(opts);
+            v
+        };
         self.ai_loiter_point_mission(
             side,
             ucid,
@@ -1473,8 +1579,8 @@ impl Db {
                 ActionKind::Sead(_) => true,
                 _ => false,
             },
-            move || init_task.clone(),
-            move || vec![main_task.clone()],
+            move || sead_combo.clone(),
+            move || orbit_tasks.clone(),
         )
     }
 
@@ -1528,6 +1634,8 @@ impl Db {
         action: Action,
         args: WithPos<AiPlaneCfg>,
         hub_mode: ai_air::HubSelectMode,
+        prefer_hub: Option<ObjectiveId>,
+        ai_skill: Option<&str>,
     ) -> Result<Option<GroupId>> {
         Ok(Some(self.add_and_spawn_ai_air(
             perf,
@@ -1542,6 +1650,8 @@ impl Db {
             None,
             BitFlags::empty(),
             hub_mode,
+            prefer_hub,
+            ai_skill,
             move |db, group, pos| {
                 db.ai_attackers_mission(
                     side,
@@ -1568,6 +1678,8 @@ impl Db {
         action: Action,
         args: WithPos<AiPlaneCfg>,
         hub_mode: ai_air::HubSelectMode,
+        prefer_hub: Option<ObjectiveId>,
+        ai_skill: Option<&str>,
     ) -> Result<Option<GroupId>> {
         Ok(Some(self.add_and_spawn_ai_air(
             perf,
@@ -1582,6 +1694,8 @@ impl Db {
             None,
             BitFlags::empty(),
             hub_mode,
+            prefer_hub,
+            ai_skill,
             move |db, group, pos| {
                 db.ai_sead_mission(
                     side,
@@ -1808,6 +1922,8 @@ impl Db {
             None,
             BitFlags::empty(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             move |db, gid, pos| {
                 db.tanker_mission(
                     side,
@@ -1864,6 +1980,8 @@ impl Db {
             None,
             BitFlags::empty(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             move |db, gid, pos| {
                 db.cruise_missile_mission(
                     side,
@@ -1913,6 +2031,8 @@ impl Db {
                 Some(args.pos),
                 BitFlags::empty(),
                 ai_air::HubSelectMode::Spawn,
+                None,
+                None,
                 |db, gid, _pos| db.ai_point_to_point_mission(gid),
             )?,
         ))
@@ -1958,6 +2078,8 @@ impl Db {
             Some(to),
             BitFlags::empty(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             |db, gid, _pos| db.ai_point_to_point_mission(gid),
         )?))
     }
@@ -2017,6 +2139,8 @@ impl Db {
             destination,
             BitFlags::empty(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             |db, gid, _pos| db.ai_point_to_point_mission(gid),
         )?;
         {
@@ -2060,6 +2184,8 @@ impl Db {
                 Some(args.pos),
                 BitFlags::empty(),
                 ai_air::HubSelectMode::Spawn,
+                None,
+                None,
                 |db, gid, _pos| db.ai_point_to_point_mission(gid),
             )?)),
             None => {
@@ -2299,6 +2425,8 @@ impl Db {
             Some(tgt),
             BitFlags::empty(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             |db, gid, _pos| db.ai_point_to_point_mission(gid),
         )?))
     }
@@ -2317,6 +2445,8 @@ impl Db {
         destination: Option<Vector2>,
         tags: BitFlags<UnitTag>,
         hub_mode: ai_air::HubSelectMode,
+        prefer_hub: Option<ObjectiveId>,
+        ai_skill: Option<&str>,
         gen_mission: impl FnOnce(&mut Db, GroupId, Vector2) -> Result<Vec<MissionPoint<'lua>>> + 'static,
     ) -> Result<GroupId> {
         let lua = spctx.lua();
@@ -2326,7 +2456,13 @@ impl Db {
         };
         let require_full_calcm_loadout =
             matches!(action.kind, ActionKind::CruiseMissileSpawn(_));
-        let hub = ai_air::select_hub_for_ai(
+        let carrier_hub_only = matches!(
+            hub_mode,
+            ai_air::HubSelectMode::OppositionCarrierSpawn
+                | ai_air::HubSelectMode::OppositionCarrierLanding
+        );
+        let ai_skill = String::from(ai_skill.unwrap_or("Excellent"));
+        let hub = ai_air::select_hub_for_ai_prefer(
             lua,
             self,
             spctx,
@@ -2337,6 +2473,7 @@ impl Db {
             unit_count,
             hub_mode,
             require_full_calcm_loadout,
+            prefer_hub,
         )?;
         let hub_pos = ai_air::hub_zone_pos(self, hub.oid)?;
         let slot0 = hub
@@ -2401,6 +2538,8 @@ impl Db {
                 repair_land_oid: None,
                 repair_overfly: false,
                 repair_delivered: false,
+                carrier_hub_only,
+                ai_skill,
             },
             owner_lock_released: false,
         };
@@ -2540,6 +2679,8 @@ impl Db {
             None,
             UnitTag::AWACS.into(),
             ai_air::HubSelectMode::Spawn,
+            None,
+            None,
             move |db, gid, pos| {
                 db.awacs_mission(
                     side,

@@ -58,6 +58,19 @@ pub(crate) struct FrontLineMapQuad {
     pub coalition: Side,
 }
 
+/// Owner Voronoi grid + connected-component labels for supply pocket cuts.
+#[derive(Debug, Clone)]
+struct TerritoryCache {
+    bbox: Bbox,
+    nx: usize,
+    ny: usize,
+    cell_w: f64,
+    cell_h: f64,
+    owners: Vec<Side>,
+    /// 0 = neutral / empty; else same-side 4-neighbor component id.
+    labels: Vec<u32>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct FrontLine {
     marks_by_key: FxHashMap<QuadKey, MarkId>,
@@ -69,6 +82,8 @@ pub(super) struct FrontLine {
     /// Hash of every `build_front_quads` input at the last build; `None` forces a rebuild.
     built_key: Option<u64>,
     water_gen: u32,
+    territory: Option<TerritoryCache>,
+    territory_key: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -390,6 +405,89 @@ fn fill_owner_grid(
         }
     }
     grid
+}
+
+fn label_components(owners: &[Side], nx: usize, ny: usize) -> Vec<u32> {
+    let mut labels = vec![0u32; nx * ny];
+    let mut next_id = 1u32;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for j0 in 0..ny {
+        for i0 in 0..nx {
+            let start = i0 + j0 * nx;
+            if labels[start] != 0 || owners[start] == Side::Neutral {
+                continue;
+            }
+            let side = owners[start];
+            let id = next_id;
+            next_id = next_id.wrapping_add(1).max(1);
+            labels[start] = id;
+            stack.clear();
+            stack.push((i0, j0));
+            while let Some((i, j)) = stack.pop() {
+                for (di, dj) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let ni = i as isize + di;
+                    let nj = j as isize + dj;
+                    if ni < 0 || nj < 0 || ni >= nx as isize || nj >= ny as isize {
+                        continue;
+                    }
+                    let (ni, nj) = (ni as usize, nj as usize);
+                    let idx = ni + nj * nx;
+                    if labels[idx] != 0 || owners[idx] != side {
+                        continue;
+                    }
+                    labels[idx] = id;
+                    stack.push((ni, nj));
+                }
+            }
+        }
+    }
+    labels
+}
+
+fn resolve_grid_dims(bbox: &Bbox, grid_size_m: f64) -> (usize, usize, f64, f64, f64) {
+    let mut cell_m = grid_size_m;
+    let (mut nx, mut ny, _, _) = grid_dims(bbox, cell_m);
+    while nx > MAX_GRID_CELLS || ny > MAX_GRID_CELLS {
+        cell_m *= 1.25;
+        (nx, ny, _, _) = grid_dims(bbox, cell_m);
+    }
+    let (_, _, cell_w, cell_h) = grid_dims(bbox, cell_m);
+    (nx, ny, cell_w, cell_h, cell_m)
+}
+
+fn build_territory_cache(sites: &[Site], bbox: &Bbox, grid_size_m: f64) -> TerritoryCache {
+    let (nx, ny, cell_w, cell_h, _) = resolve_grid_dims(bbox, grid_size_m);
+    let owners = fill_owner_grid(bbox, sites, nx, ny, cell_w, cell_h);
+    let labels = label_components(&owners, nx, ny);
+    TerritoryCache {
+        bbox: *bbox,
+        nx,
+        ny,
+        cell_w,
+        cell_h,
+        owners,
+        labels,
+    }
+}
+
+impl TerritoryCache {
+    fn cell_at(&self, pos: Vector2) -> Option<(Side, u32)> {
+        if self.cell_w <= 0. || self.cell_h <= 0. {
+            return None;
+        }
+        let ix = ((pos.x - self.bbox.min.x) / self.cell_w).floor() as isize;
+        let iy = ((pos.y - self.bbox.min.y) / self.cell_h).floor() as isize;
+        if ix < 0 || iy < 0 || ix >= self.nx as isize || iy >= self.ny as isize {
+            return None;
+        }
+        let idx = ix as usize + iy as usize * self.nx;
+        let owner = *self.owners.get(idx)?;
+        let label = *self.labels.get(idx)?;
+        if owner == Side::Neutral || label == 0 {
+            return None;
+        }
+        Some((owner, label))
+    }
 }
 
 fn grid_wall_edges(
@@ -823,18 +921,24 @@ fn build_front_quads(
     grid_size_m: f64,
     water_grid: Option<&WaterGridMask>,
 ) -> (Vec<QuadSpec>, usize, usize, f64, usize, usize, usize) {
-    let clip = clip_bbox(bbox);
-    let mut cell_m = grid_size_m;
-    let (mut nx, mut ny, _, _) = grid_dims(bbox, cell_m);
-    while nx > MAX_GRID_CELLS || ny > MAX_GRID_CELLS {
-        cell_m *= 1.25;
-        (nx, ny, _, _) = grid_dims(bbox, cell_m);
-    }
-    let (_, _, cell_w, cell_h) = grid_dims(bbox, cell_m);
-    let sep = (cell_w.min(cell_h) * 0.22_f64).clamp(200_f64, 900_f64);
-
+    let (nx, ny, cell_w, cell_h, cell_m) = resolve_grid_dims(bbox, grid_size_m);
     let grid = fill_owner_grid(bbox, sites, nx, ny, cell_w, cell_h);
-    let wall_edges = grid_wall_edges(bbox, &grid, nx, ny, cell_w, cell_h);
+    build_front_quads_from_grid(bbox, &grid, nx, ny, cell_w, cell_h, cell_m, water_grid)
+}
+
+fn build_front_quads_from_grid(
+    bbox: &Bbox,
+    grid: &[Side],
+    nx: usize,
+    ny: usize,
+    cell_w: f64,
+    cell_h: f64,
+    cell_m: f64,
+    water_grid: Option<&WaterGridMask>,
+) -> (Vec<QuadSpec>, usize, usize, f64, usize, usize, usize) {
+    let clip = clip_bbox(bbox);
+    let sep = (cell_w.min(cell_h) * 0.22_f64).clamp(200_f64, 900_f64);
+    let wall_edges = grid_wall_edges(bbox, grid, nx, ny, cell_w, cell_h);
     let wall_count = wall_edges.len();
 
     let seg_pairs: Vec<(Vector2, Vector2)> = wall_edges.iter().map(|e| (e.a, e.b)).collect();
@@ -962,7 +1066,18 @@ impl FrontLine {
         &self.map_quads
     }
 
-    fn clear(&mut self, msgq: &mut MsgQ) {
+    /// Same friendly territory component (Voronoi grid). No cache ⇒ linked (no cut).
+    pub(crate) fn supply_linked(&self, a: Vector2, b: Vector2, side: Side) -> bool {
+        let Some(t) = &self.territory else {
+            return true;
+        };
+        match (t.cell_at(a), t.cell_at(b)) {
+            (Some((sa, la)), Some((sb, lb))) => sa == side && sb == side && la == lb,
+            _ => false,
+        }
+    }
+
+    fn clear_marks(&mut self, msgq: &mut MsgQ) {
         for (_, id) in self.marks_by_key.drain() {
             msgq.delete_underlay_mark(id);
         }
@@ -973,23 +1088,54 @@ impl FrontLine {
         self.built_key = None;
     }
 
+    fn sync_territory(&mut self, cfg: &Cfg, persisted: &Persisted) -> bool {
+        let sites = collect_sites(persisted);
+        let participant_count = sites.len();
+        let revision = owner_revision(persisted);
+        let cache_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = fxhash::FxHasher::default();
+            revision.hash(&mut h);
+            participant_count.hash(&mut h);
+            cfg.front_line_grid_size_meters.to_bits().hash(&mut h);
+            h.finish()
+        };
+        if self.territory_key == Some(cache_key) {
+            return false;
+        }
+        if participant_count < 2 {
+            self.territory = None;
+        } else {
+            let bbox = bbox_from_sites(&sites);
+            self.territory = Some(build_territory_cache(
+                &sites,
+                &bbox,
+                cfg.front_line_grid_size_meters,
+            ));
+        }
+        self.territory_key = Some(cache_key);
+        true
+    }
+
     pub fn sync(&mut self, cfg: &Cfg, persisted: &Persisted, msgq: &mut MsgQ) -> bool {
+        let territory_dirty = self.sync_territory(cfg, persisted);
+
         if !cfg.front_line {
             if !self.marks_by_key.is_empty() || self.participant_count > 0 {
-                self.clear(msgq);
+                self.clear_marks(msgq);
                 return true;
             }
-            return false;
+            return territory_dirty;
         }
 
         let sites = collect_sites(persisted);
         let participant_count = sites.len();
         if participant_count < 2 {
             if !self.marks_by_key.is_empty() || self.participant_count > 0 {
-                self.clear(msgq);
+                self.clear_marks(msgq);
                 return true;
             }
-            return false;
+            return territory_dirty;
         }
 
         let revision = owner_revision(persisted);
@@ -1003,16 +1149,30 @@ impl FrontLine {
             h.finish()
         };
         if self.built_key == Some(cache_key) && !self.marks_by_key.is_empty() {
-            return false;
+            return territory_dirty;
         }
         let bbox = bbox_from_sites(&sites);
         let (want, _nx, _ny, _cell_m, seg_count, _chains, _quads) =
-            build_front_quads(
-                &sites,
-                &bbox,
-                cfg.front_line_grid_size_meters,
-                self.water_grid.as_ref(),
-            );
+            if let Some(t) = &self.territory {
+                let (_, _, _, _, cell_m) = resolve_grid_dims(&bbox, cfg.front_line_grid_size_meters);
+                build_front_quads_from_grid(
+                    &bbox,
+                    &t.owners,
+                    t.nx,
+                    t.ny,
+                    t.cell_w,
+                    t.cell_h,
+                    cell_m,
+                    self.water_grid.as_ref(),
+                )
+            } else {
+                build_front_quads(
+                    &sites,
+                    &bbox,
+                    cfg.front_line_grid_size_meters,
+                    self.water_grid.as_ref(),
+                )
+            };
         self.map_quads = want.iter().filter_map(map_quad_from_spec).collect();
         self.built_key = Some(cache_key);
         if revision == self.owner_revision
@@ -1020,7 +1180,7 @@ impl FrontLine {
             && seg_count == self.segment_count
             && !self.marks_by_key.is_empty()
         {
-            return false;
+            return territory_dirty;
         }
         let mut want_by_key: FxHashMap<QuadKey, QuadSpec> = FxHashMap::default();
         for spec in want {
@@ -1222,6 +1382,38 @@ mod tests {
         assert!(wall_count >= 1);
         assert!(chains >= 1);
         assert!(specs.len() >= 2, "red + blue segments");
+    }
+
+    #[test]
+    fn pocket_site_not_linked_to_mainland() {
+        // Blue pocket between two red sites; second blue far west = mainland.
+        let sites = [
+            Site {
+                pos: Vector2::new(0., 0.),
+                owner: Side::Red,
+            },
+            Site {
+                pos: Vector2::new(40_000., 0.),
+                owner: Side::Red,
+            },
+            Site {
+                pos: Vector2::new(20_000., 0.),
+                owner: Side::Blue,
+            },
+            Site {
+                pos: Vector2::new(-80_000., 0.),
+                owner: Side::Blue,
+            },
+        ];
+        let bbox = bbox_from_sites(&sites);
+        let t = build_territory_cache(&sites, &bbox, GRID_CELL_M);
+        let pocket = sites[2].pos;
+        let mainland = sites[3].pos;
+        let (po, pl) = t.cell_at(pocket).expect("pocket cell");
+        let (mo, ml) = t.cell_at(mainland).expect("mainland cell");
+        assert_eq!(po, Side::Blue);
+        assert_eq!(mo, Side::Blue);
+        assert_ne!(pl, ml, "encircled blue must be a separate component");
     }
 
     #[test]

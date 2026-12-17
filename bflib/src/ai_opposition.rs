@@ -6,12 +6,15 @@ Persisted with the campaign so waves / budgets survive round restart.
 
 use crate::{
     Context,
-    db::{Db, group::DeployKind},
+    db::{Db, ai_air, group::DeployKind},
     spawnctx::SpawnCtx,
 };
 use anyhow::Result;
 use bfprotocols::{
-    cfg::{AiOppositionCfg, AmbientMissionCfg, AmbientMissionKind, UnitTag},
+    cfg::{
+        AiOppositionCfg, AiPlaneKind, AmbientAiSkill, AmbientHubKind, AmbientMissionCfg,
+        AmbientMissionKind, UnitTag,
+    },
     db::{group::GroupId, objective::ObjectiveId},
     perf::PerfInner,
 };
@@ -38,6 +41,9 @@ struct Wave {
     rotary: bool,
     launched_at: DateTime<Utc>,
     hub: Option<ObjectiveId>,
+    /// Last reactive mark retarget (player centroid chase).
+    #[serde(default)]
+    last_mark_retarget: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -268,6 +274,11 @@ const WP_OFFSET_MAX_M: f64 = 20_000.;
 /// Offense (CAS / strike / SEAD): enemy hubs only this close to nearest friendly hub.
 const OFFENSE_MAX_HUB_DIST_FROM_FRIENDLY_M: f64 = 90_000.;
 
+/// Reactive chase: refresh attack/orbit mark toward live enemy players.
+const REACTIVE_RETARGET_INTERVAL_SECS: i64 = 300;
+/// Skip re-push unless the threat centroid moved at least this far (m).
+const REACTIVE_RETARGET_MIN_MOVE_M: f64 = 6_000.;
+
 fn min_dist_to_any(from: Vector2, others: &[Vector2]) -> f64 {
     others
         .iter()
@@ -300,10 +311,29 @@ fn offset_toward(from: Vector2, toward: Vector2) -> Vector2 {
     from + dir * dist
 }
 
-/// Random friendly hub, then 5–20 km toward the nearest enemy base.
+/// Friendly OAB/OLO/OFO within the front belt (same 90 km gate as offense).
+fn friendly_hubs_near_front(db: &Db, side: Side) -> Vec<Vector2> {
+    let friend = hub_positions(db, side);
+    let enemy = enemy_of(side)
+        .map(|e| hub_positions(db, e))
+        .unwrap_or_default();
+    if friend.is_empty() || enemy.is_empty() {
+        return Vec::new();
+    }
+    friend
+        .into_iter()
+        .filter(|fh| min_dist_to_any(*fh, &enemy) <= OFFENSE_MAX_HUB_DIST_FROM_FRIENDLY_M)
+        .collect()
+}
+
+/// Random friendly front-belt hub, then 5–20 km toward the nearest enemy base.
 fn pick_barcap_pos(db: &Db, side: Side) -> Option<Vector2> {
-    let hubs = hub_positions(db, side);
+    let hubs = friendly_hubs_near_front(db, side);
     if hubs.is_empty() {
+        debug!(
+            "ai_opposition barcap: {side:?} no friendly hubs within {:.0} km of enemy front",
+            OFFENSE_MAX_HUB_DIST_FROM_FRIENDLY_M / 1_000.
+        );
         return None;
     }
     let mut rng = rand::thread_rng();
@@ -313,6 +343,48 @@ fn pick_barcap_pos(db: &Db, side: Side) -> Option<Vector2> {
         .unwrap_or_default();
     let toward = nearest_hub(hub, &enemy_hubs).unwrap_or(hub);
     Some(offset_toward(hub, toward))
+}
+
+const CARRIER_BARCAP_STANDOFF_M: f64 = 20_000.;
+
+fn enemy_oab_positions(db: &Db, side: Side) -> Vec<Vector2> {
+    let mut pts = Vec::new();
+    for (_, obj) in db.persisted.objectives.into_iter() {
+        if obj.owner != side {
+            continue;
+        }
+        if obj.is_airbase() {
+            pts.push(obj.zone().pos());
+        }
+    }
+    pts
+}
+
+/// Carrier BARCAP: pick spawn carrier, CAP mark exactly 20 km toward nearest enemy OAB.
+fn pick_carrier_barcap(
+    lua: MizLua,
+    db: &Db,
+    side: Side,
+) -> Option<(ObjectiveId, Vector2)> {
+    let carriers =
+        ai_air::list_carrier_hubs_for_opposition(lua, db, side, AiPlaneKind::FixedWing);
+    if carriers.is_empty() {
+        return None;
+    }
+    let mut rng = rand::thread_rng();
+    let (oid, carrier_pos) = carriers[rng.gen_range(0..carriers.len())];
+    let enemy_oabs = enemy_of(side)
+        .map(|e| enemy_oab_positions(db, e))
+        .unwrap_or_default();
+    let toward = nearest_hub(carrier_pos, &enemy_oabs).unwrap_or(carrier_pos);
+    let delta = toward - carrier_pos;
+    let dir = if delta.magnitude_squared() > 1. {
+        delta.normalize()
+    } else {
+        let a = rng.gen_range(0.0..(std::f64::consts::TAU));
+        Vector2::new(a.cos(), a.sin())
+    };
+    Some((oid, carrier_pos + dir * CARRIER_BARCAP_STANDOFF_M))
 }
 
 /// Enemy hub near the front (not deep rear), then 5–20 km stand-off toward friendly lines.
@@ -378,6 +450,9 @@ fn launch(
     offense: bool,
     rotary: bool,
     now: DateTime<Utc>,
+    hub_mode: ai_air::HubSelectMode,
+    prefer_hub: Option<ObjectiveId>,
+    ai_skill: AmbientAiSkill,
 ) -> Result<()> {
     let spctx = SpawnCtx::new(lua)?;
     let gid = ctx.db.start_opposition_action(
@@ -388,6 +463,9 @@ fn launch(
         action,
         pos,
         duration,
+        hub_mode,
+        prefer_hub,
+        Some(ai_skill.as_dcs()),
     )?;
     let hub = ctx.db.persisted.groups.get(&gid).and_then(|g| match &g.origin {
         DeployKind::Action { origin, .. } => *origin,
@@ -402,6 +480,7 @@ fn launch(
         rotary,
         launched_at: now,
         hub,
+        last_mark_retarget: None,
     });
     state.sortie_log.push((
         side,
@@ -466,14 +545,39 @@ fn tick_ambient(ctx: &mut Context, lua: MizLua, perf: &mut PerfInner, now: DateT
                 continue;
             }
         }
-        let pos = if offense {
-            pick_offense_pos(&ctx.db, side)
+        let carrier_barcap = mission.kind.is_carrier_barcap()
+            || (!offense
+                && matches!(mission.kind, AmbientMissionKind::Barcap)
+                && matches!(mission.hub, AmbientHubKind::Carrier));
+        let (pos, prefer_hub, hub_mode) = if carrier_barcap {
+            match pick_carrier_barcap(lua, &ctx.db, side) {
+                Some((oid, mark)) => (
+                    mark,
+                    Some(oid),
+                    ai_air::HubSelectMode::OppositionCarrierSpawn,
+                ),
+                None => {
+                    debug!(
+                        "ai_opposition ambient: {side:?} no carrier hub for {:?}",
+                        mission.kind
+                    );
+                    continue;
+                }
+            }
         } else {
-            pick_barcap_pos(&ctx.db, side)
-        };
-        let Some(pos) = pos else {
-            debug!("ai_opposition ambient: {side:?} no target pos for {:?}", mission.kind);
-            continue;
+            let pos = if offense {
+                pick_offense_pos(&ctx.db, side)
+            } else {
+                pick_barcap_pos(&ctx.db, side)
+            };
+            let Some(pos) = pos else {
+                debug!(
+                    "ai_opposition ambient: {side:?} no target pos for {:?}",
+                    mission.kind
+                );
+                continue;
+            };
+            (pos, None, ai_air::HubSelectMode::OppositionSpawn)
         };
         match launch(
             ctx,
@@ -487,11 +591,14 @@ fn tick_ambient(ctx: &mut Context, lua: MizLua, perf: &mut PerfInner, now: DateT
             offense,
             matches!(mission.kind, AmbientMissionKind::HeliAttack),
             now,
+            hub_mode,
+            prefer_hub,
+            mission.skill,
         ) {
             Ok(()) => {
                 info!(
-                    "ai_opposition ambient: {side:?} {:?} via {}",
-                    mission.kind, mission.action
+                    "ai_opposition ambient: {side:?} {:?} via {} ({:?})",
+                    mission.kind, mission.action, mission.hub
                 );
                 if offense {
                     set_last_offense(&mut ctx.db.persisted.ai_opposition, side, now);
@@ -603,6 +710,9 @@ fn tick_reactive(ctx: &mut Context, lua: MizLua, perf: &mut PerfInner, now: Date
             false,
             rotary,
             now,
+            ai_air::HubSelectMode::OppositionSpawn,
+            None,
+            AmbientAiSkill::High,
         ) {
             Ok(()) => {
                 let reason = if threat_ok { "threat" } else { "balance" };
@@ -627,6 +737,105 @@ fn tick_reactive(ctx: &mut Context, lua: MizLua, perf: &mut PerfInner, now: Date
     }
 }
 
+/// Chase mobile player threats: refresh mark every 5 min if they moved ≥6 km.
+fn tick_reactive_retarget(ctx: &mut Context, lua: MizLua, now: DateTime<Utc>) {
+    let Ok(spctx) = SpawnCtx::new(lua) else {
+        return;
+    };
+    let waves: SmallVec<
+        [(
+            GroupId,
+            Side,
+            bool,
+            DateTime<Utc>,
+            Option<DateTime<Utc>>,
+            Option<Vector2>,
+        ); 8],
+    > = ctx
+        .db
+        .persisted
+        .ai_opposition
+        .waves
+        .iter()
+        .filter(|w| w.kind == WaveKind::Reactive)
+        .map(|w| {
+            let mark = ctx.db.persisted.groups.get(&w.gid).and_then(|g| match &g.origin {
+                DeployKind::Action { ai_air, .. } => Some(ai_air.active_mission.pos),
+                _ => None,
+            });
+            (
+                w.gid,
+                w.side,
+                w.rotary,
+                w.launched_at,
+                w.last_mark_retarget,
+                mark,
+            )
+        })
+        .collect();
+
+    for (gid, side, rotary, launched_at, last, old_mark) in waves {
+        let since = last.unwrap_or(launched_at);
+        if now - since < Duration::seconds(REACTIVE_RETARGET_INTERVAL_SECS) {
+            continue;
+        }
+        let Some(attacking) = enemy_of(side) else {
+            continue;
+        };
+        let (_, their_pos) = players_airborne(&ctx.db, attacking, rotary);
+        let Some(new_mark) = centroid(&their_pos) else {
+            if let Some(w) = ctx
+                .db
+                .persisted
+                .ai_opposition
+                .waves
+                .iter_mut()
+                .find(|w| w.gid == gid)
+            {
+                w.last_mark_retarget = Some(now);
+            }
+            continue;
+        };
+        let moved = old_mark
+            .filter(|o| *o != Vector2::default())
+            .map(|o| (o - new_mark).magnitude() >= REACTIVE_RETARGET_MIN_MOVE_M)
+            .unwrap_or(true);
+        if !moved {
+            if let Some(w) = ctx
+                .db
+                .persisted
+                .ai_opposition
+                .waves
+                .iter_mut()
+                .find(|w| w.gid == gid)
+            {
+                w.last_mark_retarget = Some(now);
+            }
+            continue;
+        }
+        match ctx.db.retarget_opposition_air_mark(&spctx, gid, new_mark) {
+            Ok(()) => {
+                info!(
+                    "ai_opposition reactive: {side:?} {gid:?} retarget mark [{:.0},{:.0}]",
+                    new_mark.x, new_mark.y
+                );
+                if let Some(w) = ctx
+                    .db
+                    .persisted
+                    .ai_opposition
+                    .waves
+                    .iter_mut()
+                    .find(|w| w.gid == gid)
+                {
+                    w.last_mark_retarget = Some(now);
+                }
+                ctx.db.ephemeral.dirty();
+            }
+            Err(e) => debug!("ai_opposition reactive retarget {gid:?}: {e:#}"),
+        }
+    }
+}
+
 /// Slow-tick entry: ambient then reactive (jets + helos).
 pub fn tick(lua: MizLua, ctx: &mut Context, perf: &mut PerfInner, now: DateTime<Utc>) {
     if cfg_on(&ctx.db).is_none() {
@@ -638,4 +847,5 @@ pub fn tick(lua: MizLua, ctx: &mut Context, perf: &mut PerfInner, now: DateTime<
     tick_ambient(ctx, lua, perf, now);
     tick_reactive(ctx, lua, perf, now, false);
     tick_reactive(ctx, lua, perf, now, true);
+    tick_reactive_retarget(ctx, lua, now);
 }

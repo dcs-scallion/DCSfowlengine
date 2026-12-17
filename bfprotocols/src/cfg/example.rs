@@ -2185,6 +2185,7 @@ impl Default for Cfg {
                 condition: VictoryCondition::MapOwned { fraction: 1. },
                 delay: 60,
             }),
+            carrier_last_stand_rounds: Some(1),
             admins: FxHashMap::from_iter([(
                 "f279deb7a6b62c96a78eca3ddb2bd8d0".parse().unwrap(),
                 "REAPER 32 | EvilKipper".into(),

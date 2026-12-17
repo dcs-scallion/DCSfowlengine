@@ -263,6 +263,10 @@ pub enum HubSelectMode {
     OppositionSpawn,
     /// AI opposition RTB: nearest suitable hub, no warehouse / min-mark.
     OppositionLanding,
+    /// Ambient carrier BARCAP spawn: naval dynamic FARP only.
+    OppositionCarrierSpawn,
+    /// Ambient carrier BARCAP RTB: naval dynamic FARP only.
+    OppositionCarrierLanding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -423,6 +427,16 @@ pub struct AiAirState {
     /// LogisticsRepair: repair already queued (overfly); park only credits warehouse.
     #[serde(default)]
     pub repair_delivered: bool,
+    /// Ambient carrier BARCAP: spawn/RTB only on naval dynamic FARPs.
+    #[serde(default)]
+    pub carrier_hub_only: bool,
+    /// DCS unit `skill` for spawn / cycle respawn (opposition ambient overrides).
+    #[serde(default = "default_ai_skill_excellent")]
+    pub ai_skill: String,
+}
+
+fn default_ai_skill_excellent() -> String {
+    String::from("Excellent")
 }
 
 #[derive(Debug, Clone)]
@@ -939,7 +953,7 @@ fn hub_supports_ai_air(lua: MizLua, db: &Db, obj: &Objective, kind: AiPlaneKind)
     }
 }
 
-/// Opposition ambient/reactive: FW → OAB/OLO; heli → OAB/OLO/OFO.
+/// Opposition ambient/reactive land: FW → OAB/OLO; heli → OAB/OLO/OFO (+ carrier).
 fn opposition_hub_ok(lua: MizLua, db: &Db, obj: &Objective, kind: AiPlaneKind) -> bool {
     match kind {
         AiPlaneKind::FixedWing => {
@@ -957,18 +971,56 @@ fn opposition_hub_ok(lua: MizLua, db: &Db, obj: &Objective, kind: AiPlaneKind) -
     }
 }
 
+/// Carrier-only opposition: naval dynamic FARP with live deck; FW needs traps.
+fn opposition_carrier_hub_ok(lua: MizLua, db: &Db, obj: &Objective, kind: AiPlaneKind) -> bool {
+    if !objective_has_operational_carrier(lua, db, obj) {
+        return false;
+    }
+    match kind {
+        AiPlaneKind::FixedWing => carrier_supports_fixed_wing_traps(lua, db, obj),
+        AiPlaneKind::Helicopter => true,
+    }
+}
+
 fn hub_select_is_spawn(mode: HubSelectMode) -> bool {
     matches!(
         mode,
-        HubSelectMode::Spawn | HubSelectMode::OppositionSpawn
+        HubSelectMode::Spawn
+            | HubSelectMode::OppositionSpawn
+            | HubSelectMode::OppositionCarrierSpawn
     )
 }
 
 fn hub_select_is_opposition(mode: HubSelectMode) -> bool {
     matches!(
         mode,
-        HubSelectMode::OppositionSpawn | HubSelectMode::OppositionLanding
+        HubSelectMode::OppositionSpawn
+            | HubSelectMode::OppositionLanding
+            | HubSelectMode::OppositionCarrierSpawn
+            | HubSelectMode::OppositionCarrierLanding
     )
+}
+
+fn hub_select_is_carrier_opposition(mode: HubSelectMode) -> bool {
+    matches!(
+        mode,
+        HubSelectMode::OppositionCarrierSpawn | HubSelectMode::OppositionCarrierLanding
+    )
+}
+
+/// Friendly naval dynamic FARPs usable for carrier opposition (FW traps when fixed-wing).
+pub(crate) fn list_carrier_hubs_for_opposition(
+    lua: MizLua,
+    db: &Db,
+    side: Side,
+    kind: AiPlaneKind,
+) -> Vec<(ObjectiveId, Vector2)> {
+    hub_candidate_filter(lua, db, side, kind, HubSelectMode::OppositionCarrierSpawn)
+        .filter_map(|obj| {
+            let pos = hub_zone_pos(db, obj.id).ok()?;
+            Some((obj.id, pos))
+        })
+        .collect()
 }
 
 fn hub_candidate_filter<'a>(
@@ -986,11 +1038,12 @@ fn hub_candidate_filter<'a>(
             return None;
         }
         if hub_select_is_opposition(mode) {
-            return if opposition_hub_ok(lua, db, obj, kind) {
-                Some(obj)
+            let ok = if hub_select_is_carrier_opposition(mode) {
+                opposition_carrier_hub_ok(lua, db, obj, kind)
             } else {
-                None
+                opposition_hub_ok(lua, db, obj, kind)
             };
+            return if ok { Some(obj) } else { None };
         }
         if mode == HubSelectMode::Spawn && obj.threatened {
             let deployed_farp_hub = matches!(obj.kind, ObjectiveKind::Farp { .. })
@@ -1910,7 +1963,11 @@ fn refuel_drone_by_respawn<'lua>(
         prepare_me_spawn_group(lua, &mut template, &dcs_name, hub, slot)?;
         let unit = template.group.units()?.get(1)?;
         unit.raw_remove("unitId")?;
-        unit.raw_set("skill", "Excellent")?;
+        let skill = match &group!(db, gid)?.origin {
+            DeployKind::Action { ai_air, .. } => ai_air.ai_skill.clone(),
+            _ => default_ai_skill_excellent(),
+        };
+        unit.raw_set("skill", skill.as_str())?;
         unit.raw_set("onboard_num", random_onboard_num(&mut used_onboard_nums))?;
         apply_me_template_fuel_kg(&unit, fuel_kg)?;
         apply_parking_to_template_unit(lua, db, &unit, slot, hub, slot_i)?;
@@ -2840,6 +2897,34 @@ pub(super) fn select_hub_for_ai(
     // CruiseMissileSpawn only: full CALCM pylon stock before spawn/points.
     require_full_calcm_loadout: bool,
 ) -> Result<HubPick> {
+    select_hub_for_ai_prefer(
+        lua,
+        db,
+        spctx,
+        idx,
+        side,
+        mark_pos,
+        plane,
+        unit_count,
+        mode,
+        require_full_calcm_loadout,
+        None,
+    )
+}
+
+pub(super) fn select_hub_for_ai_prefer(
+    lua: MizLua,
+    db: &Db,
+    spctx: &SpawnCtx,
+    idx: &MizIndex,
+    side: Side,
+    mark_pos: Vector2,
+    plane: &AiPlaneCfg,
+    unit_count: usize,
+    mode: HubSelectMode,
+    require_full_calcm_loadout: bool,
+    prefer_hub: Option<ObjectiveId>,
+) -> Result<HubPick> {
     let types = spawn_airframe_types(db, spctx, idx, side, &plane.template, unit_count)?;
     if types.is_empty() {
         bail!("template {} has no units", plane.template);
@@ -2858,7 +2943,10 @@ pub(super) fn select_hub_for_ai(
             {
                 return None;
             }
-            let dist_sq = carrier_mark_priority_dist_sq(db, obj, mark_pos).unwrap_or(raw_dist);
+            let mut dist_sq = carrier_mark_priority_dist_sq(db, obj, mark_pos).unwrap_or(raw_dist);
+            if prefer_hub == Some(obj.id) {
+                dist_sq = -1.;
+            }
             Some((dist_sq, obj))
         })
         .collect();
@@ -2909,7 +2997,9 @@ pub(super) fn select_hub_for_ai(
             }
             if matches!(
                 mode,
-                HubSelectMode::Landing | HubSelectMode::OppositionLanding
+                HubSelectMode::Landing
+                    | HubSelectMode::OppositionLanding
+                    | HubSelectMode::OppositionCarrierLanding
             ) {
                 log::info!(
                     "ai air landing hub {:?} for {} at {:.1} km",
@@ -2938,8 +3028,12 @@ pub(super) fn select_hub_for_ai(
     bail!(
         "no friendly base can {} {}: {}",
         match mode {
-            HubSelectMode::Spawn | HubSelectMode::OppositionSpawn => "spawn",
-            HubSelectMode::Landing | HubSelectMode::OppositionLanding => "land",
+            HubSelectMode::Spawn
+            | HubSelectMode::OppositionSpawn
+            | HubSelectMode::OppositionCarrierSpawn => "spawn",
+            HubSelectMode::Landing
+            | HubSelectMode::OppositionLanding
+            | HubSelectMode::OppositionCarrierLanding => "land",
         },
         plane.template,
         detail
@@ -3572,125 +3666,6 @@ pub(super) fn bootstrap_route_for_group<'lua>(
     Ok(route)
 }
 
-fn template_weapon_ammo_keys(template_unit: &miz::Unit<'_>) -> Vec<std::string::String> {
-    let Ok(payload) = template_unit.raw_get::<_, Table>("payload") else {
-        return vec![];
-    };
-    let Ok(pylons) = payload.raw_get::<_, Table>("pylons") else {
-        return vec![];
-    };
-    let mut keys = Vec::new();
-    let mut push = |s: std::string::String| {
-        if !s.is_empty() && !keys.iter().any(|k| k == &s) {
-            keys.push(s);
-        }
-    };
-    for pair in pylons.pairs::<Value, Table>() {
-        let Ok((_, pylon)) = pair else {
-            continue;
-        };
-        let Ok(clsid) = pylon
-            .raw_get::<_, String>("CLSID")
-            .or_else(|_| pylon.raw_get("clsid"))
-        else {
-            continue;
-        };
-        let uc = clsid.as_str().to_ascii_uppercase();
-        if uc.contains("FUEL") || uc.contains("EXT") || uc.contains("DROP") {
-            continue;
-        }
-        push(uc);
-        push(clsid
-            .as_str()
-            .trim_matches(|c| c == '{' || c == '}')
-            .to_ascii_uppercase());
-        if let Ok(desc) = pylon.raw_get::<_, Table>("descriptor") {
-            if let Ok(tn) = desc.raw_get::<_, String>("typeName") {
-                push(tn.as_str().to_ascii_uppercase());
-            }
-            if let Ok(dn) = desc.raw_get::<_, String>("displayName") {
-                push(dn.as_str().to_ascii_uppercase());
-            }
-        }
-    }
-    keys
-}
-
-fn ammo_matches_template_key(ammo: &dcso3::unit::Ammo<'_>, keys: &[std::string::String]) -> bool {
-    let Ok(count) = ammo.count() else {
-        return false;
-    };
-    if count == 0 {
-        return false;
-    }
-    let typ = ammo.type_name().unwrap_or_default().to_ascii_uppercase();
-    let display = ammo.display_name().unwrap_or_default().to_ascii_uppercase();
-    keys.iter().any(|k| {
-        typ == *k || display == *k || typ.contains(k.as_str()) || display.contains(k.as_str())
-    })
-}
-
-fn flight_template_weapon_count(
-    lua: MizLua,
-    names: &[String],
-    template_unit: &miz::Unit<'_>,
-) -> Result<u32> {
-    let keys = template_weapon_ammo_keys(template_unit);
-    if keys.is_empty() {
-        return Ok(0);
-    }
-    let mut total = 0u32;
-    for name in names {
-        let Ok(group) = Group::get_by_name(lua, name) else {
-            continue;
-        };
-        for u in group.get_units()? {
-            let u = u?;
-            if !u.is_exist()? {
-                continue;
-            }
-            for ammo in u.get_ammo()? {
-                let ammo = ammo?;
-                if is_cannon_ammo(&ammo) {
-                    continue;
-                }
-                if ammo_matches_template_key(&ammo, &keys) {
-                    total = total.saturating_add(ammo.count()?);
-                }
-            }
-        }
-    }
-    Ok(total)
-}
-
-fn template_ag_weapon_slots(template_unit: &miz::Unit<'_>) -> u32 {
-    let Ok(payload) = template_unit.raw_get::<_, Table>("payload") else {
-        return 0;
-    };
-    let Ok(pylons) = payload.raw_get::<_, Table>("pylons") else {
-        return 0;
-    };
-    let mut n = 0u32;
-    for pair in pylons.pairs::<Value, Table>() {
-        let Ok((_, pylon)) = pair else {
-            continue;
-        };
-        let Ok(clsid) = pylon
-            .raw_get::<_, String>("CLSID")
-            .or_else(|_| pylon.raw_get("clsid"))
-        else {
-            continue;
-        };
-        let uc = clsid.to_ascii_uppercase();
-        if uc.contains("FUEL") || uc.contains("EXT") || uc.contains("DROP") {
-            continue;
-        }
-        let count: u32 = pylon.raw_get("count").unwrap_or(1);
-        n = n.saturating_add(count);
-    }
-    n
-}
-
 fn ammo_weapon_flags(ammo: &dcso3::unit::Ammo<'_>) -> Option<u64> {
     ammo.try_weapon_flags()
 }
@@ -3929,10 +3904,6 @@ pub(super) fn cas_combo_task<'lua>(kind: AiPlaneKind, zone: Vector2) -> Task<'lu
     Task::ComboTask(tasks)
 }
 
-fn cas_empty_task<'lua>() -> Task<'lua> {
-    Task::ComboTask(vec![])
-}
-
 fn cas_mission_point<'lua>(
     name: &str,
     pos: Vector2,
@@ -3962,6 +3933,7 @@ fn cas_mission_point<'lua>(
 }
 
 /// CAS patrol: ingress to the player mark, then a small triangle around it (ME enroute pattern).
+/// Engage on every WP (including ingress) so threats enroute can be engaged.
 pub(super) fn cas_patrol_mission<'lua>(
     mark_pos: Vector2,
     spawn_pos: Vector2,
@@ -3973,7 +3945,7 @@ pub(super) fn cas_patrol_mission<'lua>(
     let patrol = cas_patrol_offsets(mark_pos, CAS_PATROL_RADIUS_M);
     let cas = cas_combo_task(kind, mark_pos);
     vec![
-        cas_mission_point("ingress", spawn_pos, alt, alt_typ.clone(), speed, cas_empty_task()),
+        cas_mission_point("ingress", spawn_pos, alt, alt_typ.clone(), speed, cas.clone()),
         cas_mission_point("cas", mark_pos, alt, alt_typ.clone(), speed, cas.clone()),
         cas_mission_point("cas-1", patrol[0], alt, alt_typ.clone(), speed, cas.clone()),
         cas_mission_point("cas-2", patrol[1], alt, alt_typ.clone(), speed, cas.clone()),
@@ -4429,7 +4401,7 @@ fn flight_ag_weapon_remaining(lua: MizLua, names: &[String]) -> Result<u32> {
     Ok(total)
 }
 
-fn flight_has_ag_ammo_stores(lua: MizLua, names: &[String]) -> Result<bool> {
+fn flight_has_readable_ammo(lua: MizLua, names: &[String]) -> Result<bool> {
     for name in names {
         let Ok(group) = Group::get_by_name(lua, name) else {
             continue;
@@ -4439,35 +4411,46 @@ fn flight_has_ag_ammo_stores(lua: MizLua, names: &[String]) -> Result<bool> {
             if !u.is_exist()? {
                 continue;
             }
-            for ammo in u.get_ammo()? {
-                let ammo = ammo?;
-                if is_ag_ammo_store(&ammo) {
-                    return Ok(true);
-                }
+            if u.get_ammo()?.into_iter().next().is_some() {
+                return Ok(true);
             }
         }
     }
     Ok(false)
 }
 
+/// A-G expendable for weapon bingo: DCS `AnyAGWeapon` without cannons / gun pods.
 fn is_ag_ammo_store(ammo: &dcso3::unit::Ammo<'_>) -> bool {
     if is_cannon_ammo(ammo) {
         return false;
     }
     if let Some(flags) = ammo_weapon_flags(ammo) {
-        if flags & WeaponFlag::ArmWeapon as u64 != 0 {
-            let typ = ammo.type_name().unwrap_or_default();
-            return is_status_store(Some(flags), typ.as_ref());
-        }
+        let ag = WeaponFlag::AnyAGWeapon as u64;
+        let cannons = WeaponFlag::Cannons as u64 | WeaponFlag::BuiltInCannon as u64;
+        return flags & ag != 0 && flags & cannons == 0;
     }
     let typ = ammo.type_name().unwrap_or_default().to_ascii_uppercase();
-    typ.contains("ROCKET")
-        || typ.contains("AGM")
-        || typ.contains("KH")
-        || typ.contains("C-8")
-        || typ.contains("C-13")
-        || typ.contains("S-8")
-        || typ.contains("S-13")
+    let display = ammo.display_name().unwrap_or_default().to_ascii_uppercase();
+    let s = if display.is_empty() {
+        typ.as_str()
+    } else {
+        display.as_str()
+    };
+    s.contains("ROCKET")
+        || s.contains("AGM")
+        || s.contains("LD-10")
+        || s.contains("LD10")
+        || s.contains("HARM")
+        || s.contains("ALARM")
+        || s.contains("ARM ")
+        || s.contains("BOMB")
+        || s.contains("GBU")
+        || s.contains("CBU")
+        || s.contains("KH-")
+        || s.contains("C-8")
+        || s.contains("C-13")
+        || s.contains("S-8")
+        || s.contains("S-13")
 }
 
 fn weapon_bingo(
@@ -4475,68 +4458,18 @@ fn weapon_bingo(
     db: &mut Db,
     gid: GroupId,
     dcs_names: &[String],
-    template_unit: &miz::Unit<'_>,
     mission_kind: AiAirMissionKind,
     now: DateTime<Utc>,
 ) -> Result<bool> {
     if mission_kind == AiAirMissionKind::CruiseMissileSpawn {
         return calcm_weapon_bingo_ready(lua, db, gid, now);
     }
-    let plane_kind = plane_cfg_for_ai_air(db, gid)?.kind;
-    if matches!(mission_kind, AiAirMissionKind::Attackers)
-        || matches!(plane_kind, AiPlaneKind::Helicopter)
-    {
-        let remaining = flight_ag_weapon_remaining(lua, dcs_names)?;
-        if remaining > 0 {
-            return Ok(false);
-        }
-        return Ok(flight_has_ag_ammo_stores(lua, dcs_names)?);
-    }
-    let ag_slots = template_ag_weapon_slots(template_unit);
-    if ag_slots == 0 {
+    // Avoid false bingo while DCS ammo table is still empty/unreadable.
+    if !flight_has_readable_ammo(lua, dcs_names)? {
         return Ok(false);
     }
-    let count = flight_template_weapon_count(lua, dcs_names, template_unit)?;
-    if count > 0 {
-        return Ok(false);
-    }
-    // DCS ammo keys may not match template yet; avoid false bingo when unreadable.
-    if !flight_has_readable_template_ammo(lua, dcs_names, template_unit)? {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-fn flight_has_readable_template_ammo(
-    lua: MizLua,
-    names: &[String],
-    template_unit: &miz::Unit<'_>,
-) -> Result<bool> {
-    let keys = template_weapon_ammo_keys(template_unit);
-    if keys.is_empty() {
-        return Ok(false);
-    }
-    for name in names {
-        let Ok(group) = Group::get_by_name(lua, name) else {
-            continue;
-        };
-        for u in group.get_units()? {
-            let u = u?;
-            if !u.is_exist()? {
-                continue;
-            }
-            for ammo in u.get_ammo()? {
-                let ammo = ammo?;
-                if is_cannon_ammo(&ammo) {
-                    continue;
-                }
-                if ammo_matches_template_key(&ammo, &keys) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
+    // Attackers / SEAD / heli: bingo when no A-G stores remain (AA / pods ignored).
+    Ok(flight_ag_weapon_remaining(lua, dcs_names)? == 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7596,17 +7529,7 @@ pub(super) fn advance_ai_air(
                         }
                     }
                     if !issued_rtb && mission_kind_weapon_bingo(mission_kind) {
-                        let tpl = spctx.get_template(idx, GroupKind::Any, side, &template_name)?;
-                        let template_unit = tpl.group.units()?.get(1)?;
-                        if weapon_bingo(
-                            lua,
-                            db,
-                            gid,
-                            &dcs_names,
-                            &template_unit,
-                            mission_kind,
-                            now,
-                        )? {
+                        if weapon_bingo(lua, db, gid, &dcs_names, mission_kind, now)? {
                             log::info!("ai air {gid}: bingo weapons -> RTB nearest hub");
                             issue_rtb(
                                 db,
@@ -8422,8 +8345,23 @@ pub(super) fn issue_rtb(
                     DeployKind::Action { player: None, .. }
                 )
             };
-            // Opposition / system: always nearest suitable hub (not spawn home).
-            if system_flight && req.duration_shutdown {
+            let carrier_hub_only = {
+                let group = group!(db, req.group)?;
+                match &group.origin {
+                    DeployKind::Action { ai_air, .. } => ai_air.carrier_hub_only,
+                    _ => false,
+                }
+            };
+            let land_pick = if carrier_hub_only {
+                HubSelectMode::OppositionCarrierLanding
+            } else if system_flight && req.duration_shutdown {
+                HubSelectMode::OppositionLanding
+            } else {
+                HubSelectMode::Landing
+            };
+            // Opposition / system duration: nearest suitable hub (not spawn home).
+            // Carrier BARCAP: always naval hubs; otherwise prefer spawn home when cycling.
+            if system_flight && req.duration_shutdown && !carrier_hub_only {
                 let hub = select_hub_for_ai(
                     lua,
                     db,
@@ -8478,7 +8416,7 @@ pub(super) fn issue_rtb(
                                 pos,
                                 &plane,
                                 n,
-                                HubSelectMode::Landing,
+                                land_pick,
                                 false,
                             )?;
                             log::info!(
@@ -8499,7 +8437,7 @@ pub(super) fn issue_rtb(
                         pos,
                         &plane,
                         n,
-                        HubSelectMode::Landing,
+                        land_pick,
                         false,
                     )?;
                     log::info!(
@@ -8792,15 +8730,18 @@ pub(super) fn spawn_ai_air_group<'lua>(
 ) -> Result<()> {
     let ts = Utc::now();
     let lua = spctx.lua();
-    let (fowl_name, side, cfg_template, existing_dcs_names, mission_kind) = {
+    let (fowl_name, side, cfg_template, existing_dcs_names, mission_kind, ai_skill) = {
         let group = group!(db, gid)?;
         let mission_kind = match &group.origin {
             DeployKind::Action { ai_air, .. } => ai_air.mission_kind,
             _ => AiAirMissionKind::Unknown,
         };
-        let existing = match &group.origin {
-            DeployKind::Action { ai_air, .. } => ai_air.dcs_spawn_names.clone(),
-            _ => vec![],
+        let (existing, ai_skill) = match &group.origin {
+            DeployKind::Action { ai_air, .. } => (
+                ai_air.dcs_spawn_names.clone(),
+                ai_air.ai_skill.clone(),
+            ),
+            _ => (vec![], default_ai_skill_excellent()),
         };
         (
             group.name.clone(),
@@ -8808,6 +8749,7 @@ pub(super) fn spawn_ai_air_group<'lua>(
             group.template_name.clone(),
             existing,
             mission_kind,
+            ai_skill,
         )
     };
     let unit_pool: Vec<(SpawnedUnit, String)> = {
@@ -8853,7 +8795,7 @@ pub(super) fn spawn_ai_air_group<'lua>(
         let unit = template.group.units()?.get(1)?;
         let airframe_type = unit.typ()?;
         unit.raw_remove("unitId")?;
-        unit.raw_set("skill", "Excellent")?;
+        unit.raw_set("skill", ai_skill.as_str())?;
         unit.raw_set("onboard_num", random_onboard_num(&mut used_onboard_nums))?;
         match mode {
             AiAirPersistSpawn::PersistInAir => {

@@ -39,8 +39,8 @@ mod ai_opposition;
 mod example;
 
 pub use ai_opposition::{
-    AiOppositionCfg, AmbientMissionCfg, AmbientMissionKind, AmbientOppositionCfg,
-    ReactiveOppositionCfg,
+    AiOppositionCfg, AmbientAiSkill, AmbientHubKind, AmbientMissionCfg, AmbientMissionKind,
+    AmbientOppositionCfg, ReactiveOppositionCfg,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -1307,6 +1307,14 @@ pub struct AutoResetOnVictory {
     pub delay: u32,
 }
 
+impl Cfg {
+    /// Carrier last stand length when `auto_reset` is set; `null`/`0` → 1.
+    pub fn carrier_last_stand_rounds_effective(&self) -> Option<u32> {
+        self.auto_reset.as_ref()?;
+        Some(self.carrier_last_stand_rounds.unwrap_or(1).max(1))
+    }
+}
+
 fn default_msgs_per_second() -> usize {
     5
 }
@@ -2483,6 +2491,12 @@ pub struct Cfg {
     /// a victory in the stats when the condition is met.
     #[serde(default)]
     pub auto_reset: Option<AutoResetOnVictory>,
+    /// When a side owns only naval carriers (mobile FARPs) and no AB/FOB/LO,
+    /// they get the current campaign round plus this many additional rounds to
+    /// capture a ground objective or lose. Requires `auto_reset`. `null` or `0`
+    /// is treated as `1` (cannot disable while carriers count toward MapOwned).
+    #[serde(default)]
+    pub carrier_last_stand_rounds: Option<u32>,
     /// ucids in this list are able to run admin commands
     #[serde(default)]
     pub admins: FxHashMap<Ucid, String>,
