@@ -233,16 +233,34 @@ impl Db {
         crate::sounds::play_player_export(&self.ephemeral.fowl_miz_export, lua, key, slot);
     }
 
-    pub fn play_sound_group(&self, lua: MizLua, key: &str, group: dcso3::env::miz::GroupId) {
-        crate::sounds::play_group(&self.ephemeral.fowl_miz_export, lua, key, group);
-    }
-
     pub fn play_sound_unit(&self, lua: MizLua, key: &str, unit: dcso3::env::miz::UnitId) {
         crate::sounds::play_unit_export(&self.ephemeral.fowl_miz_export, lua, key, unit);
     }
 
+    pub fn play_sound_coalition(&self, lua: MizLua, key: &str, side: Side) {
+        crate::sounds::play_coalition(&self.ephemeral.fowl_miz_export, lua, key, side);
+    }
+
     pub fn play_sound_all(&self, lua: MizLua, key: &str) {
         crate::sounds::play_all_export(&self.ephemeral.fowl_miz_export, lua, key);
+    }
+
+    /// Join/leave/switch: play via mission `trigger`, or queue until the next mission tick.
+    pub fn play_sound_player_key_to_all(&mut self, lua: MizLua, key: &str) {
+        if let Some(path) =
+            crate::sounds::resolve_player_key_out_sound(&self.ephemeral.fowl_miz_export, lua, key)
+        {
+            self.ephemeral.queue_out_sound(path.to_string());
+        }
+    }
+
+    pub fn flush_pending_out_sounds(&mut self, lua: MizLua) {
+        let pending = self.ephemeral.take_pending_out_sounds();
+        for path in pending {
+            if !crate::sounds::play_out_sound_path(lua, &path) {
+                log::warn!("pending outSound still unavailable: {path}");
+            }
+        }
     }
 
     pub fn restart_display_skew_secs(&self) -> u32 {

@@ -274,6 +274,10 @@ const WP_OFFSET_MAX_M: f64 = 20_000.;
 /// Offense (CAS / strike / SEAD): enemy hubs only this close to nearest friendly hub.
 const OFFENSE_MAX_HUB_DIST_FROM_FRIENDLY_M: f64 = 90_000.;
 
+/// Ambient BARCAP marks (land + navy) must stay this far apart (same side).
+const BARCAP_MARK_MIN_SEP_M: f64 = 100_000.;
+const BARCAP_MARK_PICK_TRIES: usize = 12;
+
 /// Reactive chase: refresh attack/orbit mark toward live enemy players.
 const REACTIVE_RETARGET_INTERVAL_SECS: i64 = 300;
 /// Skip re-push unless the threat centroid moved at least this far (m).
@@ -285,6 +289,33 @@ fn min_dist_to_any(from: Vector2, others: &[Vector2]) -> f64 {
         .map(|p| (from - p).magnitude())
         .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .unwrap_or(f64::INFINITY)
+}
+
+/// CAP marks of live ambient BARCAP / NavyBarcap waves (same side).
+fn active_ambient_barcap_marks(db: &Db, side: Side) -> Vec<Vector2> {
+    let mut out = Vec::new();
+    for w in &db.persisted.ai_opposition.waves {
+        if w.side != side || w.kind != WaveKind::Ambient || w.offense {
+            continue;
+        }
+        let Some(group) = db.persisted.groups.get(&w.gid) else {
+            continue;
+        };
+        let DeployKind::Action { ai_air, .. } = &group.origin else {
+            continue;
+        };
+        let pos = ai_air.active_mission.pos;
+        if pos != Vector2::default() {
+            out.push(pos);
+        }
+    }
+    out
+}
+
+fn barcap_mark_separated(pos: Vector2, marks: &[Vector2]) -> bool {
+    marks
+        .iter()
+        .all(|m| (pos - m).magnitude() >= BARCAP_MARK_MIN_SEP_M)
 }
 
 fn nearest_hub(from: Vector2, hubs: &[Vector2]) -> Option<Vector2> {
@@ -327,6 +358,7 @@ fn friendly_hubs_near_front(db: &Db, side: Side) -> Vec<Vector2> {
 }
 
 /// Random friendly front-belt hub, then 5–20 km toward the nearest enemy base.
+/// Retries until ≥100 km from other ambient BARCAP marks (same side).
 fn pick_barcap_pos(db: &Db, side: Side) -> Option<Vector2> {
     let hubs = friendly_hubs_near_front(db, side);
     if hubs.is_empty() {
@@ -336,13 +368,25 @@ fn pick_barcap_pos(db: &Db, side: Side) -> Option<Vector2> {
         );
         return None;
     }
-    let mut rng = rand::thread_rng();
-    let hub = hubs[rng.gen_range(0..hubs.len())];
+    let marks = active_ambient_barcap_marks(db, side);
     let enemy_hubs = enemy_of(side)
         .map(|e| hub_positions(db, e))
         .unwrap_or_default();
-    let toward = nearest_hub(hub, &enemy_hubs).unwrap_or(hub);
-    Some(offset_toward(hub, toward))
+    let mut rng = rand::thread_rng();
+    for _ in 0..BARCAP_MARK_PICK_TRIES {
+        let hub = hubs[rng.gen_range(0..hubs.len())];
+        let toward = nearest_hub(hub, &enemy_hubs).unwrap_or(hub);
+        let pos = offset_toward(hub, toward);
+        if barcap_mark_separated(pos, &marks) {
+            return Some(pos);
+        }
+    }
+    debug!(
+        "ai_opposition barcap: {side:?} no mark ≥{:.0} km from {} active CAP(s)",
+        BARCAP_MARK_MIN_SEP_M / 1_000.,
+        marks.len()
+    );
+    None
 }
 
 const CARRIER_BARCAP_STANDOFF_M: f64 = 20_000.;
@@ -360,7 +404,22 @@ fn enemy_oab_positions(db: &Db, side: Side) -> Vec<Vector2> {
     pts
 }
 
-/// Carrier BARCAP: pick spawn carrier, CAP mark exactly 20 km toward nearest enemy OAB.
+fn carrier_barcap_dir(carrier_pos: Vector2, toward: Vector2, random_azimuth: bool) -> Vector2 {
+    let mut rng = rand::thread_rng();
+    if random_azimuth {
+        let a = rng.gen_range(0.0..(std::f64::consts::TAU));
+        return Vector2::new(a.cos(), a.sin());
+    }
+    let delta = toward - carrier_pos;
+    if delta.magnitude_squared() > 1. {
+        delta.normalize()
+    } else {
+        let a = rng.gen_range(0.0..(std::f64::consts::TAU));
+        Vector2::new(a.cos(), a.sin())
+    }
+}
+
+/// Carrier BARCAP: spawn carrier + 20 km CAP mark; retry azimuths/carriers for 100 km CAP spacing.
 fn pick_carrier_barcap(
     lua: MizLua,
     db: &Db,
@@ -371,20 +430,27 @@ fn pick_carrier_barcap(
     if carriers.is_empty() {
         return None;
     }
-    let mut rng = rand::thread_rng();
-    let (oid, carrier_pos) = carriers[rng.gen_range(0..carriers.len())];
+    let marks = active_ambient_barcap_marks(db, side);
     let enemy_oabs = enemy_of(side)
         .map(|e| enemy_oab_positions(db, e))
         .unwrap_or_default();
-    let toward = nearest_hub(carrier_pos, &enemy_oabs).unwrap_or(carrier_pos);
-    let delta = toward - carrier_pos;
-    let dir = if delta.magnitude_squared() > 1. {
-        delta.normalize()
-    } else {
-        let a = rng.gen_range(0.0..(std::f64::consts::TAU));
-        Vector2::new(a.cos(), a.sin())
-    };
-    Some((oid, carrier_pos + dir * CARRIER_BARCAP_STANDOFF_M))
+    let mut rng = rand::thread_rng();
+    for attempt in 0..BARCAP_MARK_PICK_TRIES {
+        let (oid, carrier_pos) = carriers[rng.gen_range(0..carriers.len())];
+        let toward = nearest_hub(carrier_pos, &enemy_oabs).unwrap_or(carrier_pos);
+        // First try: toward enemy OAB; later: random azimuth around the ship.
+        let dir = carrier_barcap_dir(carrier_pos, toward, attempt > 0);
+        let mark = carrier_pos + dir * CARRIER_BARCAP_STANDOFF_M;
+        if barcap_mark_separated(mark, &marks) {
+            return Some((oid, mark));
+        }
+    }
+    debug!(
+        "ai_opposition navy barcap: {side:?} no mark ≥{:.0} km from {} active CAP(s)",
+        BARCAP_MARK_MIN_SEP_M / 1_000.,
+        marks.len()
+    );
+    None
 }
 
 /// Enemy hub near the front (not deep rear), then 5–20 km stand-off toward friendly lines.

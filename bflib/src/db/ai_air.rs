@@ -1960,7 +1960,7 @@ fn refuel_drone_by_respawn<'lua>(
             &cfg_template,
             cfg_unit_name.as_str(),
         )?;
-        prepare_me_spawn_group(lua, &mut template, &dcs_name, hub, slot)?;
+        prepare_me_spawn_group(lua, &mut template, &dcs_name, hub, slot, false)?;
         let unit = template.group.units()?.get(1)?;
         unit.raw_remove("unitId")?;
         let skill = match &group!(db, gid)?.origin {
@@ -2868,17 +2868,26 @@ fn free_slots_at_hub(
     if picked.len() >= needed {
         Ok(picked)
     } else if naval && objective_has_operational_carrier(lua, db, obj) {
-        if let Some(deck) = carrier_fallback_deck_slot(lua, db, obj)? {
-            let mut out = Vec::with_capacity(needed);
-            for i in 0..needed {
-                let mut s = deck.clone();
-                s.slot_id = (i as i64) + 1;
-                out.push(s);
-            }
-            Ok(out)
-        } else {
-            Ok(vec![])
+        // Deck fallback only when free — never stack on parked/claimed units.
+        let Some(deck) = carrier_fallback_deck_slot(lua, db, obj)? else {
+            return Ok(vec![]);
+        };
+        if blocker_positions
+            .iter()
+            .any(|p| near_point(*p, deck.pos, PLAYER_HUB_SLOT_BLOCK_RADIUS_M))
+        {
+            return Ok(vec![]);
         }
+        let mut out = Vec::with_capacity(needed);
+        for i in 0..needed {
+            let mut s = deck.clone();
+            s.slot_id = (i as i64) + 1;
+            if hub_slot_claimed(obj.id, &s, &claimed) {
+                return Ok(vec![]);
+            }
+            out.push(s);
+        }
+        Ok(out)
     } else {
         Ok(vec![])
     }
@@ -3049,6 +3058,13 @@ fn lua_empty_combo_task(lua: MizLua) -> Result<Table> {
     Ok(task)
 }
 
+fn lua_hold_task(lua: MizLua) -> Result<Table> {
+    let task = lua.inner().create_table()?;
+    task.raw_set("id", "Hold")?;
+    task.raw_set("params", lua.inner().create_table()?)?;
+    Ok(task)
+}
+
 /// ME TakeOffParking route: hub anchor + airdromeId + parking term.
 fn patch_me_airfield_route_lua<'lua>(
     lua: MizLua<'lua>,
@@ -3098,6 +3114,54 @@ fn patch_me_airfield_route_lua<'lua>(
     Ok(())
 }
 
+/// Cold park / Hold — no TakeOffParking until Fowl pushes bootstrap.
+fn patch_me_airfield_park_route_lua<'lua>(
+    lua: MizLua<'lua>,
+    group: &miz::Group<'lua>,
+    hub: &HubPick,
+    slot: &HubSlot,
+) -> Result<()> {
+    let route: Table = match group.raw_get("route") {
+        Ok(r) => r,
+        Err(_) => {
+            let r = lua.inner().create_table()?;
+            group.raw_set("route", r.clone())?;
+            r
+        }
+    };
+    let points = lua.inner().create_table()?;
+    let p1 = lua.inner().create_table()?;
+    p1.raw_set("type", "Land")?;
+    p1.raw_set("x", slot.pos.x)?;
+    p1.raw_set("y", slot.pos.y)?;
+    p1.raw_set("alt", hub_slot_baro_alt(lua, slot, hub.baro_alt)?)?;
+    p1.raw_set("alt_type", "BARO")?;
+    p1.raw_set("action", "Turning Point")?;
+    p1.raw_set("speed", ME_PARKING_WAYPOINT_SPEED)?;
+    p1.raw_set("speed_locked", true)?;
+    p1.raw_set("ETA", 0f64)?;
+    p1.raw_set("ETA_locked", true)?;
+    p1.raw_set("formation_template", "")?;
+    p1.raw_set("task", lua_hold_task(lua)?)?;
+    let props = lua.inner().create_table()?;
+    props.raw_set("addopt", lua.inner().create_table()?)?;
+    p1.raw_set("properties", props)?;
+    if let Some(ab) = hub.airbase_id {
+        p1.raw_set("airdromeId", ab.inner())?;
+    } else {
+        p1.raw_set("airdromeId", Value::Nil)?;
+    }
+    p1.raw_set("helipadId", Value::Nil)?;
+    p1.raw_set("linkUnit", Value::Nil)?;
+    if let Some(parking) = hub_slot_parking_label(slot) {
+        p1.raw_set("parking", parking.as_str())?;
+    }
+    points.raw_set(1, p1)?;
+    route.raw_set("points", points)?;
+    group.raw_set("route", route)?;
+    Ok(())
+}
+
 fn patch_me_helipad_route_lua<'lua>(
     lua: MizLua<'lua>,
     group: &miz::Group<'lua>,
@@ -3133,6 +3197,46 @@ fn patch_me_helipad_route_lua<'lua>(
     p1.raw_set("helipadId", slot.slot_id)?;
     p1.raw_set("linkUnit", slot.slot_id)?;
     p1.raw_set("timeReFuAr", ME_PARKING_REFUEL_REARM)?;
+    points.raw_set(1, p1)?;
+    route.raw_set("points", points)?;
+    group.raw_set("route", route)?;
+    Ok(())
+}
+
+fn patch_me_helipad_park_route_lua<'lua>(
+    lua: MizLua<'lua>,
+    group: &miz::Group<'lua>,
+    hub: &HubPick,
+    slot: &HubSlot,
+) -> Result<()> {
+    let route: Table = match group.raw_get("route") {
+        Ok(r) => r,
+        Err(_) => {
+            let r = lua.inner().create_table()?;
+            group.raw_set("route", r.clone())?;
+            r
+        }
+    };
+    let points = lua.inner().create_table()?;
+    let p1 = lua.inner().create_table()?;
+    p1.raw_set("type", "Land")?;
+    p1.raw_set("x", slot.pos.x)?;
+    p1.raw_set("y", slot.pos.y)?;
+    p1.raw_set("alt", hub_slot_baro_alt(lua, slot, hub.baro_alt)?)?;
+    p1.raw_set("alt_type", "BARO")?;
+    p1.raw_set("action", "Turning Point")?;
+    p1.raw_set("speed", ME_HELI_PARKING_SPEED)?;
+    p1.raw_set("speed_locked", true)?;
+    p1.raw_set("ETA", 0f64)?;
+    p1.raw_set("ETA_locked", true)?;
+    p1.raw_set("formation_template", "")?;
+    p1.raw_set("task", lua_hold_task(lua)?)?;
+    let props = lua.inner().create_table()?;
+    props.raw_set("addopt", lua.inner().create_table()?)?;
+    p1.raw_set("properties", props)?;
+    p1.raw_set("airdromeId", Value::Nil)?;
+    p1.raw_set("helipadId", slot.slot_id)?;
+    p1.raw_set("linkUnit", slot.slot_id)?;
     points.raw_set(1, p1)?;
     route.raw_set("points", points)?;
     group.raw_set("route", route)?;
@@ -3185,6 +3289,50 @@ fn patch_me_carrier_deck_route_lua<'lua>(
     Ok(())
 }
 
+fn patch_me_carrier_deck_park_route_lua<'lua>(
+    lua: MizLua<'lua>,
+    group: &miz::Group<'lua>,
+    hub: &HubPick,
+    slot: &HubSlot,
+) -> Result<()> {
+    let Some(ship_id) = slot.link_unit else {
+        bail!("carrier deck route missing link_unit");
+    };
+    let route: Table = match group.raw_get("route") {
+        Ok(r) => r,
+        Err(_) => {
+            let r = lua.inner().create_table()?;
+            group.raw_set("route", r.clone())?;
+            r
+        }
+    };
+    let points = lua.inner().create_table()?;
+    let p1 = lua.inner().create_table()?;
+    p1.raw_set("type", "Land")?;
+    p1.raw_set("x", slot.pos.x)?;
+    p1.raw_set("y", slot.pos.y)?;
+    p1.raw_set("alt", hub_slot_baro_alt(lua, slot, hub.baro_alt)?)?;
+    p1.raw_set("alt_type", "BARO")?;
+    p1.raw_set("action", "Turning Point")?;
+    p1.raw_set("speed", ME_PARKING_WAYPOINT_SPEED)?;
+    p1.raw_set("speed_locked", true)?;
+    p1.raw_set("ETA", 0f64)?;
+    p1.raw_set("ETA_locked", true)?;
+    p1.raw_set("formation_template", "")?;
+    p1.raw_set("task", lua_hold_task(lua)?)?;
+    let props = lua.inner().create_table()?;
+    props.raw_set("addopt", lua.inner().create_table()?)?;
+    p1.raw_set("properties", props)?;
+    p1.raw_set("airdromeId", Value::Nil)?;
+    p1.raw_set("helipadId", ship_id)?;
+    p1.raw_set("linkUnit", ship_id)?;
+    p1.raw_set("parking", "1")?;
+    points.raw_set(1, p1)?;
+    route.raw_set("points", points)?;
+    group.raw_set("route", route)?;
+    Ok(())
+}
+
 fn random_onboard_num(used: &mut FxHashSet<u8>) -> String {
     let mut rng = thread_rng();
     for _ in 0..128 {
@@ -3207,6 +3355,7 @@ fn prepare_me_spawn_group<'lua>(
     dcs_name: &str,
     hub: &HubPick,
     slot: &HubSlot,
+    takeoff: bool,
 ) -> Result<()> {
     template.group.set("lateActivation", false)?;
     template.group.set("hidden", false)?;
@@ -3218,11 +3367,25 @@ fn prepare_me_spawn_group<'lua>(
     template.group.raw_set("task", "CAS")?;
     template.group.raw_set("taskSelected", true)?;
     if slot.link_unit.is_some() {
-        patch_me_carrier_deck_route_lua(lua, &template.group, hub, slot)?;
+        if takeoff {
+            patch_me_carrier_deck_route_lua(lua, &template.group, hub, slot)?;
+        } else {
+            patch_me_carrier_deck_park_route_lua(lua, &template.group, hub, slot)?;
+        }
     } else {
-        match slot.kind {
-            HubSlotKind::Parking => patch_me_airfield_route_lua(lua, &template.group, hub, slot)?,
-            HubSlotKind::Helipad => patch_me_helipad_route_lua(lua, &template.group, hub, slot)?,
+        match (slot.kind, takeoff) {
+            (HubSlotKind::Parking, true) => {
+                patch_me_airfield_route_lua(lua, &template.group, hub, slot)?
+            }
+            (HubSlotKind::Parking, false) => {
+                patch_me_airfield_park_route_lua(lua, &template.group, hub, slot)?
+            }
+            (HubSlotKind::Helipad, true) => {
+                patch_me_helipad_route_lua(lua, &template.group, hub, slot)?
+            }
+            (HubSlotKind::Helipad, false) => {
+                patch_me_helipad_park_route_lua(lua, &template.group, hub, slot)?
+            }
         }
     }
     let group_pos = if slot.link_unit.is_some() {
@@ -3246,6 +3409,8 @@ const PARKING_SLOT_RADIUS_M: f64 = 600.;
 const AIRFIELD_GROUND_RADIUS_M: f64 = 3_000.;
 /// Cyclic AI: engines-off hold on parking before destroy/respawn.
 const CYCLIC_PARK_HOLD_MIN: i64 = 10;
+/// ai_opposition (no player): shorter hold so new spawns are less likely to stack.
+const OPPOSITION_CYCLIC_PARK_HOLD_MIN: i64 = 2;
 /// One-shot RTB: wait on parking with engines off before despawn (seconds).
 const ONE_SHOT_SHUTDOWN_PARK_SEC: i64 = 90;
 /// One-shot taxi: allow this long before treating as stuck (large hubs need more than 3 min).
@@ -3273,8 +3438,12 @@ fn servicing_complete_wait() -> Duration {
     Duration::seconds(ME_PARKING_REFUEL_REARM * 60)
 }
 
-fn cyclic_park_hold_wait() -> Duration {
-    Duration::minutes(CYCLIC_PARK_HOLD_MIN)
+fn cyclic_park_hold_wait(opposition: bool) -> Duration {
+    Duration::minutes(if opposition {
+        OPPOSITION_CYCLIC_PARK_HOLD_MIN
+    } else {
+        CYCLIC_PARK_HOLD_MIN
+    })
 }
 
 fn ai_air_occupies_hub_slot(ai_air: &AiAirState) -> bool {
@@ -7643,6 +7812,14 @@ pub(super) fn advance_ai_air(
             let wait_done = now - phase_since >= servicing_complete_wait();
             let on_parking = flight_all_on_parking_slots(lua, &dcs_names, &hub_pick.slots);
             let on_field = flight_all_on_airfield_ground(lua, &dcs_names, &hub_pick, hub_pos);
+            let stopped = flight_nearly_stopped_on_ground(lua, &dcs_names);
+            // Abort a premature TakeOffParking roll during the service window.
+            if !on_parking && on_field {
+                park_shutdown_all(lua, &dcs_names)?;
+                if !stopped {
+                    return Ok(());
+                }
+            }
             if !on_parking && !(on_field && wait_done) {
                 ensure_ground_parking_task(lua, db, spctx, &hub_pick, &hub_pick.slots, &dcs_names)?;
                 return Ok(());
@@ -7651,7 +7828,18 @@ pub(super) fn advance_ai_air(
                 return Ok(());
             }
             if !wait_done {
-                ensure_ground_parking_task(lua, db, spctx, &hub_pick, &hub_pick.slots, &dcs_names)?;
+                if on_parking {
+                    ensure_ground_parking_task(
+                        lua,
+                        db,
+                        spctx,
+                        &hub_pick,
+                        &hub_pick.slots,
+                        &dcs_names,
+                    )?;
+                } else if on_field {
+                    park_shutdown_all(lua, &dcs_names)?;
+                }
                 return Ok(());
             }
             let fuel_min = BINGO_FUEL_FRAC + 0.05;
@@ -7919,16 +8107,63 @@ pub(super) fn advance_ai_air(
         }
         AiAirPhase::Legacy => (),
         AiAirPhase::ShutdownParked => {
-            let (phase_since, cyclic_handoff) = {
+            let (phase_since, cyclic_handoff, opposition) = {
                 let group = group!(db, gid)?;
-                let DeployKind::Action { ai_air, .. } = &group.origin else {
+                let DeployKind::Action { player, ai_air, .. } = &group.origin else {
                     return Ok(());
                 };
-                (ai_air.phase_since, ai_air.servicing_handoff)
+                (
+                    ai_air.phase_since,
+                    ai_air.servicing_handoff,
+                    player.is_none(),
+                )
             };
             let on_parking = flight_all_on_parking_slots(lua, &dcs_names, &hub_pick.slots);
             let on_field = flight_all_on_airfield_ground(lua, &dcs_names, &hub_pick, hub_pos);
             let stopped = flight_nearly_stopped_on_ground(lua, &dcs_names);
+            let cyclic_hold = mission_kind_cycles(mission_kind)
+                && !duration_shutdown
+                && cyclic_handoff;
+            // Cyclic: stopped on field after an aborted takeoff taxi still counts as parked.
+            if cyclic_hold && (on_parking || (on_field && stopped)) {
+                park_shutdown_all(lua, &dcs_names)?;
+                if now - phase_since >= cyclic_park_hold_wait(opposition) {
+                    log::info!("ai air {gid}: park hold complete -> cycle respawn + bootstrap");
+                    cycle_respawn_ai_air_at_hub(
+                        lua,
+                        db,
+                        spctx,
+                        idx,
+                        gid,
+                        side,
+                        &hub_pick,
+                        plane_kind,
+                        true,
+                        perf,
+                    )?;
+                }
+                return Ok(());
+            }
+            if cyclic_hold {
+                if on_field {
+                    park_shutdown_all(lua, &dcs_names)?;
+                } else if now - phase_since > Duration::seconds(ONE_SHOT_SHUTDOWN_PARK_SEC) {
+                    log::info!("ai air {gid}: park hold off field -> cycle respawn + bootstrap");
+                    cycle_respawn_ai_air_at_hub(
+                        lua,
+                        db,
+                        spctx,
+                        idx,
+                        gid,
+                        side,
+                        &hub_pick,
+                        plane_kind,
+                        true,
+                        perf,
+                    )?;
+                }
+                return Ok(());
+            }
             if !on_parking {
                 if on_field {
                     if !stopped {
@@ -7956,27 +8191,6 @@ pub(super) fn advance_ai_air(
                 return Ok(());
             }
             park_shutdown_all(lua, &dcs_names)?;
-            if mission_kind_cycles(mission_kind)
-                && !duration_shutdown
-                && cyclic_handoff
-            {
-                if now - phase_since >= cyclic_park_hold_wait() {
-                    log::info!("ai air {gid}: park hold complete -> cycle respawn + bootstrap");
-                    cycle_respawn_ai_air_at_hub(
-                        lua,
-                        db,
-                        spctx,
-                        idx,
-                        gid,
-                        side,
-                        &hub_pick,
-                        plane_kind,
-                        true,
-                        perf,
-                    )?;
-                }
-                return Ok(());
-            }
             if duration_shutdown || mission_kind_one_shot(mission_kind) {
                 if now - phase_since > Duration::seconds(ONE_SHOT_SHUTDOWN_PARK_SEC)
                     && flight_on_ground(lua, &dcs_names)?
@@ -8228,7 +8442,7 @@ fn try_hub_pick_at_objective(
         bail!("base not owned");
     }
     let claimed = claimed_hub_slots_excluding(db, except);
-    let mut slots = free_slots_at_hub(
+    let slots = free_slots_at_hub(
         lua,
         db,
         obj,
@@ -8239,24 +8453,9 @@ fn try_hub_pick_at_objective(
         except,
         false,
     )?;
-    if slots.len() < unit_count
-        && objective_is_naval_carrier(db, obj)
-        && objective_has_operational_carrier(lua, db, obj)
-        && (matches!(plane.kind, AiPlaneKind::Helicopter)
-            || carrier_supports_fixed_wing_traps(lua, db, obj))
-    {
-            if let Some(deck) = carrier_fallback_deck_slot(lua, db, obj)? {
-                slots.clear();
-                for i in 0..unit_count {
-                    let mut s = deck.clone();
-                    s.slot_id = (i as i64) + 1;
-                    slots.push(s);
-                }
-            }
-        }
-        if slots.len() < unit_count {
-            bail!("no free slots at {}", obj.name);
-        }
+    if slots.len() < unit_count {
+        bail!("no free slots at {}", obj.name);
+    }
     let airbase_id = hub_airbase_id(db, lua, oid)?;
     finish_hub_pick(lua, db, oid, slots, airbase_id)
 }
@@ -8352,16 +8551,33 @@ pub(super) fn issue_rtb(
                     _ => false,
                 }
             };
-            let land_pick = if carrier_hub_only {
-                HubSelectMode::OppositionCarrierLanding
-            } else if system_flight && req.duration_shutdown {
-                HubSelectMode::OppositionLanding
-            } else {
-                HubSelectMode::Landing
-            };
             // Opposition / system duration: nearest suitable hub (not spawn home).
-            // Carrier BARCAP: always naval hubs; otherwise prefer spawn home when cycling.
-            if system_flight && req.duration_shutdown && !carrier_hub_only {
+            // Carrier BARCAP: spawn home only — never another ship.
+            if carrier_hub_only {
+                let home_oid = spawn_home_objective(db, req.group).ok_or_else(|| {
+                    anyhow!("carrier BARCAP RTB: no spawn home hub")
+                })?;
+                let hub = try_hub_pick_at_objective(
+                    lua,
+                    db,
+                    side,
+                    home_oid,
+                    &plane,
+                    n,
+                    Some(req.group),
+                )
+                .map_err(|e| {
+                    anyhow!("carrier BARCAP RTB: spawn home unavailable ({e:#})")
+                })?;
+                log::info!(
+                    "ai air rtb {} -> hub {:?} (carrier spawn home)",
+                    req.group,
+                    objective!(db, hub.oid)
+                        .map(|o| o.name.as_str())
+                        .unwrap_or("?")
+                );
+                hub
+            } else if system_flight && req.duration_shutdown {
                 let hub = select_hub_for_ai(
                     lua,
                     db,
@@ -8416,7 +8632,7 @@ pub(super) fn issue_rtb(
                                 pos,
                                 &plane,
                                 n,
-                                land_pick,
+                                HubSelectMode::Landing,
                                 false,
                             )?;
                             log::info!(
@@ -8437,7 +8653,7 @@ pub(super) fn issue_rtb(
                         pos,
                         &plane,
                         n,
-                        land_pick,
+                        HubSelectMode::Landing,
                         false,
                     )?;
                     log::info!(
@@ -8780,6 +8996,20 @@ pub(super) fn spawn_ai_air_group<'lua>(
     let mut oids = SmallVec::<[dcso3::object::DcsOid<dcso3::group::ClassGroup>; 4]>::new();
     let mut used_onboard_nums: FxHashSet<u8> = FxHashSet::default();
     let flight_anchor = centroid2d(unit_pool.iter().map(|(su, _)| su.pos));
+    let spawn_takeoff = match mode {
+        AiAirPersistSpawn::NewDeploy => true,
+        AiAirPersistSpawn::PersistGround => matches!(
+            group!(db, gid)?.origin,
+            DeployKind::Action {
+                ai_air: AiAirState {
+                    phase: AiAirPhase::Bootstrap | AiAirPhase::Departing,
+                    ..
+                },
+                ..
+            }
+        ),
+        AiAirPersistSpawn::PostServiceCycle | AiAirPersistSpawn::PersistInAir => false,
+    };
     for (slot_i, (su, cfg_unit_name)) in unit_pool.iter().enumerate() {
         let dcs_name = existing_dcs_names
             .get(slot_i)
@@ -8817,7 +9047,7 @@ pub(super) fn spawn_ai_air_group<'lua>(
                     .slots
                     .get(slot_i)
                     .ok_or_else(|| anyhow!("no hub slot for unit {}", slot_i + 1))?;
-                prepare_me_spawn_group(lua, &mut template, &dcs_name, hub, slot)?;
+                prepare_me_spawn_group(lua, &mut template, &dcs_name, hub, slot, spawn_takeoff)?;
                 apply_parking_to_template_unit(lua, db, &unit, slot, hub, slot_i)?;
                 match slot.kind {
                     HubSlotKind::Helipad => log::info!(

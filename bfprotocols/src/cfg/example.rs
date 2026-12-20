@@ -2362,6 +2362,7 @@ impl Default for Cfg {
             calcm_mission_range: 600000,
             calcm_mission: true,
             lock_sides: true,
+            player_sides: FxHashSet::from_iter([Side::Blue, Side::Red]),
             web_link_free_joins: 10,
             web_link_dashboard_url: String::from("https://stats.attrition.cz/"),
             airborne_deslot_block: true,

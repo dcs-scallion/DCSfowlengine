@@ -270,6 +270,14 @@ impl<K, V> Tree<K, V> {
             .transpose()?)
     }
 
+    /// Delete a key without decoding the old value.
+    pub fn remove_discard(&self, key: &K) -> Result<bool>
+    where
+        K: KV,
+    {
+        Ok(self.inner.remove(serialize(key)?)?.is_some())
+    }
+
     /// Compare and swap. Capable of unique creation, conditional
     /// modification, or deletion. If old is None, this will only set
     /// the value if it doesn't exist yet. If new is None, will delete
@@ -591,6 +599,20 @@ impl<K, V> Tree<K, V> {
         K: Prefix<P>,
     {
         Ok(Iter::from_sled(self.inner.scan_prefix(serialize(prefix)?)))
+    }
+
+    /// Prefix keys only. Does not decode values.
+    pub fn scan_prefix_keys<P>(&self, prefix: &P) -> Result<Vec<K>>
+    where
+        P: KV,
+        K: Prefix<P>,
+    {
+        let mut keys = Vec::new();
+        for item in self.inner.scan_prefix(serialize(prefix)?) {
+            let (k, _) = item?;
+            keys.push(deserialize(&k)?);
+        }
+        Ok(keys)
     }
 
     /// Returns the first key and value in the `Tree`, or

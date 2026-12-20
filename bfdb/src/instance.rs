@@ -5,11 +5,13 @@
 //! single-server flags synthesize one instance whose id is [`DEFAULT_INSTANCE`].
 //! Untagged rounds in the Sled DB belong to that default instance.
 use anyhow::{bail, Context, Result};
+use dcso3::net::Ucid;
 use netidx::path::Path as NetidxPath;
 use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
 };
 
@@ -76,6 +78,9 @@ impl InstanceCfg {
 pub(crate) struct InstancesFile {
     #[serde(default)]
     pub default: Option<String>,
+    /// UCIDs that may pin a dashboard display name in MY PROFILE.
+    #[serde(default)]
+    pub display_name_override_ucids: Vec<String>,
     pub instances: Vec<InstanceCfg>,
 }
 
@@ -83,6 +88,7 @@ pub(crate) struct InstancesFile {
 pub(crate) struct Registry {
     instances: Vec<Arc<InstanceCfg>>,
     default: InstanceId,
+    display_name_override_ucids: HashSet<String>,
 }
 
 impl Registry {
@@ -148,9 +154,12 @@ impl Registry {
             }
             None => Arc::from(file.instances[0].id.as_str()),
         };
+        let display_name_override_ucids =
+            parse_display_name_override_ucids(&file.display_name_override_ucids)?;
         Ok(Self {
             instances: file.instances.into_iter().map(Arc::new).collect(),
             default,
+            display_name_override_ucids,
         })
     }
 
@@ -168,7 +177,16 @@ impl Registry {
         Self {
             instances: vec![Arc::new(cfg)],
             default,
+            display_name_override_ucids: HashSet::new(),
         }
+    }
+
+    pub(crate) fn allows_display_name_override(&self, ucid: &Ucid) -> bool {
+        self.display_name_override_ucids.contains(&ucid.to_string())
+    }
+
+    pub(crate) fn display_name_override_ucid_count(&self) -> usize {
+        self.display_name_override_ucids.len()
     }
 
     pub(crate) fn all(&self) -> &[Arc<InstanceCfg>] {
@@ -211,4 +229,18 @@ impl Registry {
             .iter()
             .find(|i| i.dcs_server_name.as_deref() == Some(name))
     }
+}
+
+fn parse_display_name_override_ucids(raw: &[String]) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    for s in raw {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ucid = Ucid::from_str(trimmed)
+            .with_context(|| format!("display_name_override_ucids: invalid UCID {trimmed:?}"))?;
+        out.insert(ucid.to_string());
+    }
+    Ok(out)
 }

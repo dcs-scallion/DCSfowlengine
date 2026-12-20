@@ -783,6 +783,7 @@ impl Db {
             t.ephemeral.defer_initial_logistics_sync_to = true;
         }
         t.sync_objective_jtacs_from_cfg();
+        t.enforce_player_sides();
         t.ephemeral.dirty();
         Ok(t)
     }
@@ -797,6 +798,7 @@ impl Db {
         spctx: &SpawnCtx,
     ) -> Result<()> {
         debug!("init slots");
+        self.enforce_player_sides();
         self.build_carrier_slot_maps(miz)?;
         self.sync_objective_jtacs_from_cfg();
         self.sync_production_static_uid_map(lua)

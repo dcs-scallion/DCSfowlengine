@@ -2173,7 +2173,8 @@ impl Db {
             .collect::<SmallVec<[_; 64]>>();
         let cfg = Arc::clone(&self.ephemeral.cfg);
         let cull_distance = (cfg.unit_cull_distance as f64).powi(2);
-        let mut is_close_to_enemies: FxHashSet<UnitId> = FxHashSet::default();
+        // Keep units near any objective so a later owner flip still sees parked troops.
+        let mut nearby_units: FxHashSet<UnitId> = FxHashSet::default();
         let mut check_close_units = |units: &Map<UnitId, SpawnedUnit>,
                                      close_units: &FxHashSet<UnitId>,
                                      csar_pilots: &SetM<GroupId>,
@@ -2187,19 +2188,20 @@ impl Db {
                 let unit = units
                     .get(uid)
                     .ok_or_else(|| anyhow!("unknown unit {uid}"))?;
-                if obj.owner != unit.side {
-                    let air = unit.tags.0.contains(UnitTag::Aircraft)
-                        || unit.tags.0.contains(UnitTag::Helicopter);
-                    let unarmed = unit.tags.0.contains(UnitTag::Unarmed);
-                    let csar = csar_pilots.contains(&unit.group);
-                    let fowl_crate = crates.contains(&unit.group);
-                    let cull_dist = if air {
-                        cull_distance
-                    } else {
-                        ground_cull_distance
-                    };
-                    let dist = na::distance_squared(&obj.zone.pos().into(), &unit.pos.into());
-                    if dist <= cull_dist {
+                let air = unit.tags.0.contains(UnitTag::Aircraft)
+                    || unit.tags.0.contains(UnitTag::Helicopter);
+                let cull_dist = if air {
+                    cull_distance
+                } else {
+                    ground_cull_distance
+                };
+                let dist = na::distance_squared(&obj.zone.pos().into(), &unit.pos.into());
+                if dist <= cull_dist {
+                    nearby_units.insert(*uid);
+                    if obj.owner != unit.side {
+                        let unarmed = unit.tags.0.contains(UnitTag::Unarmed);
+                        let csar = csar_pilots.contains(&unit.group);
+                        let fowl_crate = crates.contains(&unit.group);
                         // Crates/CSAR: no spawn keep-alive (would reveal presence).
                         if !csar && !fowl_crate {
                             *spawn = true;
@@ -2214,7 +2216,6 @@ impl Db {
                         } else {
                             *threat = true;
                         }
-                        is_close_to_enemies.insert(*uid);
                     }
                 }
             }
@@ -2374,7 +2375,7 @@ impl Db {
         }
         self.ephemeral
             .units_potentially_close_to_enemies
-            .retain(|uid| is_close_to_enemies.contains(uid));
+            .retain(|uid| nearby_units.contains(uid));
         for oid in became_threatened.iter().chain(became_clear.iter()) {
             if let Ok(obj) = objective!(self, oid) {
                 let production = match &obj.kind {
@@ -3279,13 +3280,6 @@ impl Db {
                     if let Some(id) = self.ephemeral.group_marks.remove(gid) {
                         self.ephemeral.msgs.delete_mark(id)
                     }
-                    for uid in &group!(self, gid)?.units {
-                        if !unit!(self, uid)?.dead {
-                            self.ephemeral
-                                .units_potentially_close_to_enemies
-                                .insert(*uid);
-                        }
-                    }
                 }
                 let set_owner = || -> Result<()> {
                     if let Some(abids) = self.ephemeral.airbases_by_oid.get(&oid) {
@@ -3355,6 +3349,13 @@ impl Db {
             }
         }
         if actually_captured.len() > 0 {
+            for (uid, unit) in &self.persisted.units {
+                if !unit.dead {
+                    self.ephemeral
+                        .units_potentially_close_to_enemies
+                        .insert(*uid);
+                }
+            }
             if self.ephemeral.sync_front_line(&self.persisted) {
                 self.ephemeral.request_objective_overlay_refresh();
             }

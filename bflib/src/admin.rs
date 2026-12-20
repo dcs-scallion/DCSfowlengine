@@ -700,9 +700,16 @@ pub fn get_airbase(db: &Db, name: &str) -> Result<ObjectiveId> {
     }
 }
 
-fn admin_sideswitch(ctx: &mut Context, side: Side, name: String) -> Result<()> {
+fn admin_sideswitch(ctx: &mut Context, lua: MizLua, side: Side, name: String) -> Result<()> {
     let ucid = get_player_ucid(ctx, name.as_str())?;
-    ctx.db.force_sideswitch_player(&ucid, side)
+    let display = ctx
+        .db
+        .player(&ucid)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| name.clone());
+    ctx.db.force_sideswitch_player(&ucid, side)?;
+    crate::chatcmd::sideswitch_success(ctx, lua, display, side);
+    Ok(())
 }
 
 fn with_mut_cfg<F: FnOnce(&mut Cfg) -> Result<()>>(ctx: &mut Context, f: F) -> Result<()> {
@@ -1771,7 +1778,7 @@ pub(super) fn run_admin_commands(ctx: &mut Context, lua: MizLua) -> Result<Admin
                 }
             }
             AdminCommand::SideSwitch { side, player } => {
-                if let Err(e) = admin_sideswitch(ctx, side, player.clone()) {
+                if let Err(e) = admin_sideswitch(ctx, lua, side, player.clone()) {
                     reply_err!("could not sideswitch {:?}", e)
                 } else {
                     reply_ok!("{player} sideswitched to {side}")
@@ -1998,7 +2005,13 @@ pub(super) fn run_admin_commands(ctx: &mut Context, lua: MizLua) -> Result<Admin
             },
             AdminCommand::PlayerSideSwitch { ucid, side } => {
                 match ctx.db.sideswitch_player(&ucid, side) {
-                    Ok(()) => reply_ok!("switched to {side}"),
+                    Ok(()) => {
+                        let name = ctx.db.player(&ucid).map(|p| p.name.clone());
+                        if let Some(name) = name {
+                            crate::chatcmd::sideswitch_success(ctx, lua, name, side);
+                        }
+                        reply_ok!("switched to {side}")
+                    }
                     Err(e) => reply_err!("{e}"),
                 }
             }

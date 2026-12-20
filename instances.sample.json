@@ -2,6 +2,8 @@
   "//": "bfdb --instances <this file>. One entry per DCS server on this machine. Without --instances, legacy CLI flags synthesize one instance id \"default\".",
   "//default": "Which instance answers a request with no ?instance=. Defaults to the first entry.",
   "default": "attrition1",
+  "//display_name_override_ucids": "UCIDs that may pin a dashboard display name in MY PROFILE. Empty or omitted = off.",
+  "display_name_override_ucids": [],
   "instances": [
     {
       "//": "Stable URL-safe key. Rounds in the Sled DB are tagged with it -- never change it once a campaign has run.",

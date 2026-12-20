@@ -3918,6 +3918,15 @@ impl Db {
         info!(
             "debugging_objectives_coalition_switch: flipped {flipped} objective owner(s)"
         );
+        if flipped > 0 {
+            for (uid, unit) in &self.persisted.units {
+                if !unit.dead {
+                    self.ephemeral
+                        .units_potentially_close_to_enemies
+                        .insert(*uid);
+                }
+            }
+        }
         self.ephemeral.dirty();
     }
 

@@ -641,9 +641,20 @@ async fn api_leaderboard(
 }
 
 /// GET /api/pilots — public pilot ids + names (all-time, for name resolution)
-async fn api_all_pilots(db: StatsDb) -> std::result::Result<impl warp::Reply, Error> {
+/// `?dcs=1` returns last DCS join names (Kill Feed); default uses pinned display names.
+async fn api_all_pilots(
+    db: StatsDb,
+    q: std::collections::HashMap<String, String>,
+) -> std::result::Result<impl warp::Reply, Error> {
     let data = task::block_in_place(|| -> Result<String> {
-        let pilots = db.all_pilot_names()?;
+        let dcs_names = q
+            .get("dcs")
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+        let pilots = if dcs_names {
+            db.all_pilot_dcs_names()?
+        } else {
+            db.all_pilot_names()?
+        };
         let mut entries = Vec::with_capacity(pilots.len());
         for (ucid, name) in &pilots {
             entries.push(serde_json::json!({
@@ -1598,7 +1609,7 @@ async fn api_capture_events(
                 "objective": c.objective_name,
                 "side": format!("{:?}", c.side),
                 "by": c.by.iter()
-                    .map(|u| db.pilot_name(u).unwrap_or_else(|| "Unknown".into()))
+                    .map(|u| db.last_dcs_pilot_name(u).unwrap_or_else(|| "Unknown".into()))
                     .collect::<Vec<_>>(),
                 "by_id": by_ids,
             }));
@@ -2208,6 +2219,7 @@ async fn api_profile(
         "id": public_id,
         "ucid": ucid_s,
         "display_name": task::block_in_place(|| db.pilot_name(&ucid)),
+        "display_name_editable": db.can_edit_display_name(&ucid),
         "sides": sides,
         "selected_instance": inst.id.to_string(),
         "live": live_selected,
@@ -2227,6 +2239,25 @@ struct SideSwitchBody {
 #[derive(Deserialize)]
 struct PreferencesBody {
     units: String,
+}
+
+#[derive(Deserialize)]
+struct DisplayNameBody {
+    display_name: String,
+}
+
+/// POST /api/profile/display-name — pin dashboard name (UCID allowlist only).
+async fn api_profile_display_name(
+    session_id: Option<Uuid>,
+    body: DisplayNameBody,
+    db: StatsDb,
+) -> std::result::Result<impl warp::Reply, Error> {
+    let (_session, ucid) = require_claimed_ucid(session_id, &db).await?;
+    let display_name = task::block_in_place(|| db.set_display_name_override(&ucid, &body.display_name))?;
+    Ok(json_response(serde_json::to_string(&serde_json::json!({
+        "ok": true,
+        "display_name": display_name,
+    })).map_err(anyhow::Error::from)?))
 }
 
 /// POST /api/profile/preferences — account settings (units, …).
@@ -5159,6 +5190,10 @@ fn registry_from_args(args: &Args) -> Result<Registry> {
                 reg.all().len(),
                 path.display()
             );
+            log::info!(
+                "display name override UCIDs: {}",
+                reg.display_name_override_ucid_count()
+            );
             Ok(reg)
         }
         None => Ok(Registry::single(InstanceCfg {
@@ -5451,6 +5486,7 @@ async fn main() -> Result<()> {
 
     let all_pilots = warp::path!("api" / "pilots")
         .and(with_db(db.clone()))
+        .and(warp::query::<std::collections::HashMap<String, String>>())
         .then(api_all_pilots);
 
     let objectives = warp::path!("api" / "objectives")
@@ -5704,6 +5740,13 @@ async fn main() -> Result<()> {
         .and(warp::body::json::<PreferencesBody>())
         .and(with_db(db.clone()))
         .then(api_profile_preferences);
+
+    let profile_display_name = warp::path!("api" / "profile" / "display-name")
+        .and(warp::post())
+        .and(extract_session_cookie())
+        .and(warp::body::json::<DisplayNameBody>())
+        .and(with_db(db.clone()))
+        .then(api_profile_display_name);
 
     let squadrons_list = warp::path!("api" / "squadrons")
         .and(warp::get())
@@ -6313,6 +6356,7 @@ async fn main() -> Result<()> {
         .or(auth_claim_code)
         .or(profile_side_switch)
         .or(profile_preferences)
+        .or(profile_display_name)
         .or(squadron_create)
         .or(squadron_leave)
         .or(squadron_decide)

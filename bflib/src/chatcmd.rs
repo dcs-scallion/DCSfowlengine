@@ -31,16 +31,44 @@ use regex::Regex;
 use smallvec::{SmallVec, smallvec};
 use std::{mem, sync::Arc, sync::OnceLock};
 
-pub(crate) fn register_success(ctx: &mut Context, id: PlayerId, name: String, side: Side) {
+const PLAYER_TEAM_PANEL_SECS: i64 = 10;
+
+fn player_team_sound_key(prefix: &str, side: Side) -> Option<&'static str> {
+    match (prefix, side) {
+        ("player_join", Side::Blue) => Some("player_join_blue"),
+        ("player_join", Side::Red) => Some("player_join_red"),
+        ("player_leave", Side::Blue) => Some("player_leave_blue"),
+        ("player_leave", Side::Red) => Some("player_leave_red"),
+        ("player_switch", Side::Blue) => Some("player_switch_blue"),
+        ("player_switch", Side::Red) => Some("player_switch_red"),
+        _ => None,
+    }
+}
+
+pub(crate) fn register_success(
+    ctx: &mut Context,
+    lua: MizLua,
+    id: PlayerId,
+    name: String,
+    side: Side,
+) {
     let msg = String::from(format_compact!(
         "Welcome to the {:?} team. You may only occupy slots belonging to your team. Good luck!",
         side
     ));
     ctx.db.ephemeral.msgs().send(MsgTyp::Chat(Some(id)), msg);
-    ctx.db.ephemeral.msgs().send(
-        MsgTyp::Chat(None),
-        format_compact!("{} has joined {:?} team", name, side),
-    );
+    let announce = format_compact!("{} has joined {:?}", name, side);
+    ctx.db
+        .ephemeral
+        .msgs()
+        .send(MsgTyp::Chat(None), announce.clone());
+    ctx.db
+        .ephemeral
+        .msgs()
+        .panel_to_all(PLAYER_TEAM_PANEL_SECS, false, announce);
+    if let Some(key) = player_team_sound_key("player_join", side) {
+        ctx.db.play_sound_player_key_to_all(lua, key);
+    }
 }
 
 pub(crate) fn register_already_on(ctx: &mut Context, id: PlayerId, side: Side) {
@@ -64,8 +92,14 @@ fn register_player(ctx: &mut Context, lua: HooksLua, id: PlayerId, msg: String) 
         .db
         .register_player(ifo.ucid.clone(), ifo.name.clone(), side)
     {
-        Ok(()) => register_success(ctx, id, name, side),
+        Ok(()) => register_success(ctx, MizLua::from_env(lua), id, name, side),
         Err(RegErr::AlreadyOn(side)) => register_already_on(ctx, id, side),
+        Err(RegErr::SideNotAllowed(side)) => {
+            ctx.db.ephemeral.msgs().send(
+                MsgTyp::Chat(Some(id)),
+                format_compact!("this campaign does not allow players on the {side:?} coalition"),
+            );
+        }
         Err(RegErr::AlreadyRegistered(side_switches, orig_side)) => {
             let msg = String::from(match side_switches {
                 None => format_compact!(
@@ -94,9 +128,37 @@ fn register_player(ctx: &mut Context, lua: HooksLua, id: PlayerId, msg: String) 
     Ok("".into())
 }
 
-pub(crate) fn sideswitch_success(ctx: &mut Context, name: String, side: Side) {
-    let msg = String::from(format_compact!("{} has switched to {:?}", name, side));
-    ctx.db.ephemeral.msgs().send(MsgTyp::Chat(None), msg);
+pub(crate) fn sideswitch_success(ctx: &mut Context, lua: MizLua, name: String, side: Side) {
+    let announce = format_compact!("{} has switched to {:?}", name, side);
+    ctx.db
+        .ephemeral
+        .msgs()
+        .send(MsgTyp::Chat(None), announce.clone());
+    ctx.db
+        .ephemeral
+        .msgs()
+        .panel_to_all(PLAYER_TEAM_PANEL_SECS, false, announce);
+    if let Some(key) = player_team_sound_key("player_switch", side) {
+        ctx.db.play_sound_player_key_to_all(lua, key);
+    }
+}
+
+pub(crate) fn announce_player_leave(ctx: &mut Context, lua: MizLua, name: String, side: Side) {
+    if !matches!(side, Side::Blue | Side::Red) {
+        return;
+    }
+    let announce = format_compact!("{} has left {:?}", name, side);
+    ctx.db
+        .ephemeral
+        .msgs()
+        .send(MsgTyp::Chat(None), announce.clone());
+    ctx.db
+        .ephemeral
+        .msgs()
+        .panel_to_all(PLAYER_TEAM_PANEL_SECS, false, announce);
+    if let Some(key) = player_team_sound_key("player_leave", side) {
+        ctx.db.play_sound_player_key_to_all(lua, key);
+    }
 }
 
 fn sideswitch_player(
@@ -120,7 +182,7 @@ fn sideswitch_player(
     match ctx.db.sideswitch_player(&ifo.ucid, side) {
         Ok(()) => {
             let name = ifo.name.clone();
-            sideswitch_success(ctx, name, side);
+            sideswitch_success(ctx, MizLua::from_env(lua), name, side);
         }
         Err(e) => ctx.db.ephemeral.msgs().send(MsgTyp::Chat(Some(id)), e),
     }

@@ -796,6 +796,8 @@ pub(crate) struct StatsDbInner {
     web_auth: crate::web_auth::WebAuthStore,
     squadrons: crate::squadrons::SquadronStore,
     pilot_public: crate::pilot_public::PilotPublicIds,
+    /// Pinned dashboard names for UCIDs listed in instances.json.
+    display_name_overrides: Tree<std::string::String, std::string::String>,
     trail_points: Tree<(RoundId, std::string::String, i64), (f64, f64, f64, f64)>,
     objective_captures: Tree<(RoundId, ObjectiveId), u32>,
     captures: Tree<(RoundId, CaptureId), CaptureRecord>,
@@ -1096,6 +1098,7 @@ impl StatsDb {
             web_auth: crate::web_auth::WebAuthStore::open(&db)?,
             squadrons: crate::squadrons::SquadronStore::open(&db)?,
             pilot_public: crate::pilot_public::PilotPublicIds::open(&db)?,
+            display_name_overrides: Tree::open(&db, "pilot_display_name_override")?,
             trail_points: Tree::open(&db, "trail_points")?,
             objective_captures: Tree::open(&db, "objective_captures")?,
             captures: Tree::open(&db, "captures")?,
@@ -1611,10 +1614,15 @@ impl StatsDb {
                                         continue;
                                     }
                                 };
+                                let kind = stat_variant_name(&st);
                                 if let Err(e) =
                                     task::block_in_place(|| self.add_stat(&inst, &mut ctx, ts, st))
                                 {
-                                    error!("[{}] failed to add stat {}", inst.id, format_db_err(&e))
+                                    error!(
+                                        "[{}] failed to add {kind} stat {}",
+                                        inst.id,
+                                        format_db_err(&e)
+                                    )
                                 }
                             }
                         }
@@ -1647,7 +1655,7 @@ impl StatsDb {
                             sortie,
                             round,
                             seq,
-                            unit_tags_cache: fxhash::FxHashMap::default(),
+                            unit_tags_cache: self.readable_unit_classification(round),
                         });
                     }
                 }
@@ -1734,11 +1742,12 @@ impl StatsDb {
                     if !stats.is_empty() {
                         let count = stats.len();
                         for (ts, st) in stats {
+                            let kind = stat_variant_name(&st);
                             if let Err(e) =
                                 task::block_in_place(|| self.add_stat(&inst, &mut ctx, ts, st))
                             {
                                 warn!(
-                                    "[{}] failed to add stat from JSONL: {}",
+                                    "[{}] failed to add {kind} from JSONL: {}",
                                     inst.id,
                                     format_db_err(&e)
                                 );
@@ -1804,9 +1813,10 @@ impl StatsDb {
             }
             let count = stats.len();
             for (ts, st) in stats {
+                let kind = stat_variant_name(&st);
                 if let Err(e) = self.add_stat(inst, ctx, ts, st) {
                     warn!(
-                        "[{}] failed to add stat from sealed segment: {}",
+                        "[{}] failed to add {kind} from sealed segment: {}",
                         inst.id,
                         format_db_err(&e)
                     );
@@ -2399,9 +2409,7 @@ impl StatsDb {
             return Ok(());
         }
         let kid = KillId::new(&self.db)?;
-        // kill_seen is written only after all inserts succeed — if classify/kills.insert
-        // fails the cursor position is NOT advanced (caller logs and continues), so the
-        // event will be retried on next JSONL read and dedup will fire correctly then.
+        // kill_seen is written only after inserts succeed. JSONL cursor still advances on failure.
         // DCS Hit often omits weapon_name; fill from same-shooter Shot before persist.
         dead.backfill_weapon_names();
         let kind = self.classify_kill_target(ctx.round, &dead, Some(ctx))?;
@@ -2635,14 +2643,7 @@ impl StatsDb {
         let mut entries: Vec<(Ucid, String, Aggregates)> = map
             .into_iter()
             .map(|(ucid, agg)| {
-                let name = self
-                    .pilots
-                    .pilots
-                    .get(&ucid)
-                    .ok()
-                    .flatten()
-                    .and_then(|p| p.name.last().cloned())
-                    .unwrap_or_default();
+                let name = self.pilot_name(&ucid).unwrap_or_default().into();
                 (ucid, name, agg)
             })
             .collect();
@@ -2716,9 +2717,7 @@ impl StatsDb {
         Ok(out)
     }
 
-    /// Get all pilot UCIDs and their most recent names (all-time, for name resolution)
-    /// Latest known display name for a pilot, if we've ever seen them.
-    pub(crate) fn pilot_name(&self, ucid: &Ucid) -> Option<std::string::String> {
+    pub(crate) fn last_dcs_pilot_name(&self, ucid: &Ucid) -> Option<std::string::String> {
         self.pilots
             .pilots
             .get(ucid)
@@ -2727,15 +2726,67 @@ impl StatsDb {
             .and_then(|p| p.name.last().map(|s| s.to_string()))
     }
 
+    fn pinned_display_name(&self, ucid: &Ucid) -> Option<std::string::String> {
+        if !self.0.instances.allows_display_name_override(ucid) {
+            return None;
+        }
+        self.0
+            .display_name_overrides
+            .get(&ucid.to_string())
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn can_edit_display_name(&self, ucid: &Ucid) -> bool {
+        self.0.instances.allows_display_name_override(ucid)
+    }
+
+    pub(crate) fn set_display_name_override(
+        &self,
+        ucid: &Ucid,
+        name: &str,
+    ) -> Result<std::string::String> {
+        if !self.can_edit_display_name(ucid) {
+            bail!("display name override is not enabled for this account");
+        }
+        let name = normalize_display_name(name)?;
+        self.0
+            .display_name_overrides
+            .insert(&ucid.to_string(), &name)?;
+        Ok(name)
+    }
+
+    /// Dashboard display name: pinned override when configured, else last DCS name.
+    pub(crate) fn pilot_name(&self, ucid: &Ucid) -> Option<std::string::String> {
+        self.pinned_display_name(ucid)
+            .or_else(|| self.last_dcs_pilot_name(ucid))
+    }
+
     pub(crate) fn all_pilot_names(&self) -> Result<Vec<(Ucid, String)>> {
         let merged_away = self.merged_away_ucids();
         let mut entries = Vec::new();
         for r in self.pilots.pilots.iter() {
-            let (ucid, pilot) = r?;
+            let (ucid, _) = r?;
             if merged_away.contains(&ucid) {
                 continue;
             }
-            let name = pilot.name.last().map(|s| s.clone()).unwrap_or_default();
+            let name = self.pilot_name(&ucid).unwrap_or_default().into();
+            entries.push((ucid, name));
+        }
+        Ok(entries)
+    }
+
+    /// Last DCS join names, ignoring pinned dashboard display names.
+    pub(crate) fn all_pilot_dcs_names(&self) -> Result<Vec<(Ucid, String)>> {
+        let merged_away = self.merged_away_ucids();
+        let mut entries = Vec::new();
+        for r in self.pilots.pilots.iter() {
+            let (ucid, _) = r?;
+            if merged_away.contains(&ucid) {
+                continue;
+            }
+            let name = self.last_dcs_pilot_name(&ucid).unwrap_or_default().into();
             entries.push((ucid, name));
         }
         Ok(entries)
@@ -2753,9 +2804,7 @@ impl StatsDb {
             if rid != round { continue; }
             if ri.points == 0 { continue; }
             if !linked.contains(&ucid.to_string()) { continue; }
-            let name = self.pilots.pilots.get(&ucid)?
-                .and_then(|p| p.name.last().map(|s| s.to_string()))
-                .unwrap_or_default();
+            let name = self.pilot_name(&ucid).unwrap_or_default();
             let side = format!("{:?}", ri.side.1);
             result.push((name, ri.points, side));
         }
@@ -2863,9 +2912,7 @@ impl StatsDb {
             let ((ucid, rid), ri) = r?;
             if rid != round { continue; }
             if ri.connected.is_none() { continue; }
-            let name = self.pilots.pilots.get(&ucid)?
-                .and_then(|p| p.name.last().map(|s| s.to_string()))
-                .unwrap_or_default();
+            let name = self.last_dcs_pilot_name(&ucid).unwrap_or_default();
             let aircraft = ri.slot.and_then(|s| s.vehicle).map(|v| format!("{}", v));
             // Register fires only once per campaign; later rounds often have Neutral
             // until Sideswitch — fall back to last known Blue/Red and persist it.
@@ -3615,7 +3662,9 @@ impl StatsDb {
                 }
             }};
         }
-        purge_prefix!(self.session);
+        for k in self.session.scan_prefix_keys(&rid)? {
+            self.session.remove_discard(&k)?;
+        }
         purge_prefix!(self.objectives);
         purge_prefix!(self.equipment);
         purge_prefix!(self.liquids);
@@ -3778,10 +3827,10 @@ impl StatsDb {
 
     /// Career aggregates for one pilot — sum of per-round trees (same as leaderboard).
     pub(crate) fn pilot_detail(&self, ucid: &Ucid) -> Result<Option<(String, Aggregates)>> {
-        let name = match self.pilots.pilots.get(ucid)? {
-            None => return Ok(None),
-            Some(pilot) => pilot.name.last().cloned().unwrap_or_default(),
-        };
+        if self.pilots.pilots.get(ucid)?.is_none() {
+            return Ok(None);
+        }
+        let name: String = self.pilot_name(ucid).unwrap_or_default().into();
         let mut total = Aggregates::default();
         let mut any = false;
         for r in self.pilots.aggregates.iter() {
@@ -4262,21 +4311,55 @@ impl StatsDb {
 
     /// Scan the session tree for the latest unit_classification entry for `typ`.
     /// Used by query paths (no live ctx) and as fallback before first SessionStart.
+    /// Unreadable bincode rows are skipped so one old Session cannot drop a Kill.
     fn unit_tags_from_session_cfg_scan(
         &self,
         round: RoundId,
         typ: &str,
     ) -> Result<Option<UnitTags>> {
         let mut best: Option<(DateTime<Utc>, UnitTags)> = None;
+        let mut skipped = 0u64;
+        let mut sample: Option<std::string::String> = None;
         for r in self.session.scan_prefix(&round)? {
-            let ((_, ts), session) = r?;
-            if let Some(tags) = session.cfg.unit_classification.get(&Vehicle::from(typ)) {
-                if best.map_or(true, |(t, _)| ts >= t) {
-                    best = Some((ts, *tags));
+            match r {
+                Ok(((_, ts), session)) => {
+                    if let Some(tags) = session.cfg.unit_classification.get(&Vehicle::from(typ)) {
+                        if best.map_or(true, |(t, _)| ts >= t) {
+                            best = Some((ts, *tags));
+                        }
+                    }
+                }
+                Err(e) => {
+                    skipped += 1;
+                    if sample.is_none() {
+                        sample = Some(format_db_err(&e));
+                    }
                 }
             }
         }
+        if skipped > 0 && best.is_none() {
+            warn!(
+                "unit_tags_from_session_cfg_scan: skipped {skipped} unreadable session(s) in {round:?} (e.g. {})",
+                sample.as_deref().unwrap_or("?")
+            );
+        }
         Ok(best.map(|(_, t)| t))
+    }
+
+    /// Newest readable Session CFG tags for this round. Empty if none decode.
+    fn readable_unit_classification(
+        &self,
+        round: RoundId,
+    ) -> fxhash::FxHashMap<Vehicle, UnitTags> {
+        let Ok(iter) = self.session.scan_prefix(&round) else {
+            return fxhash::FxHashMap::default();
+        };
+        for r in iter.rev() {
+            if let Ok((_, session)) = r {
+                return session.cfg.unit_classification;
+            }
+        }
+        fxhash::FxHashMap::default()
     }
 
     /// Prefer this shot's type; else another shot by the same UCID on the Dead
@@ -4549,14 +4632,19 @@ impl StatsDb {
                 perf,
                 frame,
             } => {
-                match self
-                    .session
-                    .scan_prefix(&ctx.round)?
-                    .next_back()
-                    .transpose()?
-                {
+                match self.session.scan_prefix(&ctx.round)?.next_back() {
                     None => bail!("no session for {} is in progress", &ctx.sortie),
-                    Some((k, mut session)) => {
+                    Some(Err(e)) => {
+                        // Do not rewrite the unreadable row or attach end to an older Session.
+                        warn!(
+                            "SessionEnd: latest session for {:?} is unreadable ({}); closing sorties without rewriting Session",
+                            ctx.round,
+                            format_db_err(&e)
+                        );
+                        self.finalize_round_open_sorties_restart(ctx.round, time)?;
+                        self.clear_round_online_presence(ctx.round, "SessionEnd")?;
+                    }
+                    Some(Ok((k, mut session))) => {
                         session.end = Some(SessionEnd {
                             api: api_perf,
                             engine: perf,
@@ -5551,4 +5639,20 @@ impl StatsDb {
         self.request_jsonl_rebuild()?;
         Ok(())
     }
+}
+
+const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+fn normalize_display_name(name: &str) -> Result<std::string::String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("display name is empty");
+    }
+    if name.chars().count() > MAX_DISPLAY_NAME_CHARS {
+        bail!("display name is too long (max {MAX_DISPLAY_NAME_CHARS} characters)");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        bail!("display name contains invalid characters");
+    }
+    Ok(name.to_string())
 }

@@ -1347,6 +1347,10 @@ fn default_lock_sides() -> bool {
     true
 }
 
+fn default_player_sides() -> FxHashSet<Side> {
+    FxHashSet::from_iter([Side::Blue, Side::Red])
+}
+
 fn default_web_link_free_joins() -> u32 {
     10
 }
@@ -2674,6 +2678,9 @@ pub struct Cfg {
     /// choose for the duration of the round
     #[serde(default = "default_lock_sides")]
     pub lock_sides: bool,
+    /// Coalitions human players may join. Omit for Blue and Red. PvE: `["Blue"]`.
+    #[serde(default = "default_player_sides")]
+    pub player_sides: FxHashSet<Side>,
     /// Free server joins before dashboard `-linkme` is required for Unit/MultiCrew
     /// slots. 0 disables the gate. Enforcement is fail-open when bfdb is unreachable.
     #[serde(default = "default_web_link_free_joins")]
@@ -2891,6 +2898,7 @@ impl Cfg {
             fs::write(path, serde_json::to_string_pretty(&cfg)?)?
         }
         cfg.validate_jtac_default_codes()?;
+        cfg.validate_player_sides()?;
         cfg.acmi_sanitize.validate()?;
         cfg.setmission.validate()?;
         cfg.discord_map.validate_campaign_top10_sizes()?;
@@ -2986,6 +2994,35 @@ impl Cfg {
             Side::Red => self.jtac_default_code_red,
             Side::Neutral => self.jtac_default_code_blue,
         }
+    }
+
+    /// True when humans may register / slot on this coalition.
+    pub fn player_side_allowed(&self, side: Side) -> bool {
+        matches!(side, Side::Blue | Side::Red) && self.player_sides.contains(&side)
+    }
+
+    /// When exactly one coalition is open to players, persisted players on any other side move there.
+    pub fn sole_player_side(&self) -> Option<Side> {
+        let blue = self.player_sides.contains(&Side::Blue);
+        let red = self.player_sides.contains(&Side::Red);
+        match (blue, red) {
+            (true, false) => Some(Side::Blue),
+            (false, true) => Some(Side::Red),
+            _ => None,
+        }
+    }
+
+    fn validate_player_sides(&self) -> Result<()> {
+        if self.player_sides.is_empty() {
+            bail!("player_sides must include Blue and/or Red");
+        }
+        if self.player_sides.contains(&Side::Neutral) {
+            bail!("player_sides cannot include Neutral");
+        }
+        if !self.player_sides.contains(&Side::Blue) && !self.player_sides.contains(&Side::Red) {
+            bail!("player_sides must include Blue and/or Red");
+        }
+        Ok(())
     }
 
     fn validate_jtac_default_codes(&self) -> Result<()> {
@@ -3311,5 +3348,38 @@ mod scheduled_restart_slot_tests {
             .mission_start_slot_index(prague_summer(2026, 6, 15, 0, 30), window)
             .unwrap();
         assert_eq!(cycle[i % cycle.len()], "07:00");
+    }
+}
+
+#[cfg(test)]
+mod player_sides_tests {
+    use super::*;
+
+    #[test]
+    fn default_allows_both() {
+        let cfg = Cfg::default();
+        assert!(cfg.player_side_allowed(Side::Blue));
+        assert!(cfg.player_side_allowed(Side::Red));
+        assert_eq!(cfg.sole_player_side(), None);
+        cfg.validate_player_sides().unwrap();
+    }
+
+    #[test]
+    fn blue_only() {
+        let mut cfg = Cfg::default();
+        cfg.player_sides = FxHashSet::from_iter([Side::Blue]);
+        assert!(cfg.player_side_allowed(Side::Blue));
+        assert!(!cfg.player_side_allowed(Side::Red));
+        assert_eq!(cfg.sole_player_side(), Some(Side::Blue));
+        cfg.validate_player_sides().unwrap();
+    }
+
+    #[test]
+    fn rejects_empty_and_neutral() {
+        let mut cfg = Cfg::default();
+        cfg.player_sides = FxHashSet::default();
+        assert!(cfg.validate_player_sides().is_err());
+        cfg.player_sides = FxHashSet::from_iter([Side::Neutral]);
+        assert!(cfg.validate_player_sides().is_err());
     }
 }

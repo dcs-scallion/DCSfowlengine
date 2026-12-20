@@ -75,7 +75,12 @@ pub enum SlotAuth {
     },
     /// Unit/MultiCrew blocked until dashboard `-linkme` (free joins exhausted).
     WebLinkRequired,
+    /// CFG `player_sides` excludes this coalition for human players.
+    PlayerSideLocked(Side),
 }
+
+/// Silent unlinked connects before the dashboard chat reminder starts.
+const WEB_LINK_CHAT_AFTER_JOINS: u32 = 3;
 
 /// Persisted dashboard link / free-join counter per UCID.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,6 +94,7 @@ pub struct WebLinkGate {
 pub enum RegErr {
     AlreadyRegistered(Option<u8>, Side),
     AlreadyOn(Side),
+    SideNotAllowed(Side),
 }
 
 #[derive(Debug, Clone)]
@@ -862,26 +868,20 @@ impl Db {
         }
     }
 
-    /// TryChangeSlot runs before LeaveUnit; play while the player still occupies the aircraft.
-    /// Hooks env has no Unit.getInstance — use only persisted state + dostring_in.
-    pub(crate) fn play_life_return_while_in_aircraft(&mut self, lua: MizLua, ucid: &Ucid) {
-        let Some(group_id) = self.aircraft_life_return_sound_group(ucid) else {
+    /// TryChangeSlot runs before LeaveUnit; remember coalition playback until deslot finishes.
+    pub(crate) fn stash_life_return_sound(&mut self, ucid: &Ucid) {
+        if self.aircraft_life_return_sound_group(ucid).is_none() {
+            return;
+        }
+        let Some(side) = self.persisted.players.get(ucid).map(|p| p.side) else {
             return;
         };
-        if crate::sounds::play_life_return_from_hooks(
-            &self.ephemeral.fowl_miz_export,
-            lua,
-            group_id,
-        ) {
-            self.ephemeral.life_return_sound_played.insert(*ucid);
-            info!("life_return sound played for {ucid} (TryChangeSlot, group {group_id:?})");
-        } else {
-            warn!("life_return sound failed for {ucid} at TryChangeSlot");
-        }
+        self.ephemeral.pending_life_return_sound.insert(*ucid, side);
+        info!("life_return sound queued for {ucid} ({side:?})");
     }
 
-    pub(crate) fn life_return_sound_already_played(&mut self, ucid: &Ucid) -> bool {
-        self.ephemeral.life_return_sound_played.remove(ucid)
+    pub(crate) fn clear_pending_life_return_sound(&mut self, ucid: &Ucid) {
+        self.ephemeral.pending_life_return_sound.remove(ucid);
     }
 
     /// Returns miz_gid when the player is eligible for a life refund on deslot.
@@ -910,7 +910,7 @@ impl Db {
             .map(|sifo| sifo.miz_gid)
     }
 
-    fn web_link_blocks_aircraft(&self, ucid: &Ucid) -> bool {
+    pub fn web_link_blocks_aircraft(&self, ucid: &Ucid) -> bool {
         if self.ephemeral.cfg.web_link_free_joins == 0 {
             return false;
         }
@@ -944,12 +944,15 @@ impl Db {
         }
         let remaining = free.saturating_sub(used);
         if remaining > 0 {
+            if used <= WEB_LINK_CHAT_AFTER_JOINS {
+                return None;
+            }
             Some(format_compact!(
-                "{player_name}, Free joins left: {remaining} of {free} (this join counted). Link for stats and later aircraft access: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE"
+                "{player_name}, You may join Attrition {free} times without a Dashboard account. This visit: {used} of {free}. Then link for stats and aircraft access: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE"
             ))
         } else {
             Some(format_compact!(
-                "{player_name}, Free joins used up ({used}/{free}). Aircraft slots locked until linked: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE. Combined Arms still OK."
+                "{player_name}, The {free} joins without a Dashboard account are used ({used}/{free}). Aircraft slots need a Dashboard account: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE. Combined Arms still OK."
             ))
         }
     }
@@ -1094,6 +1097,9 @@ impl Db {
                 if slot.is_spectator() {
                     return SlotAuth::Yes(None);
                 }
+                if !self.ephemeral.cfg.player_side_allowed(slot_side) {
+                    return SlotAuth::PlayerSideLocked(slot_side);
+                }
                 return SlotAuth::NotRegistered(slot_side);
             }
         };
@@ -1101,6 +1107,11 @@ impl Db {
             player.jtac_or_spectators = true;
             player.current_slot = None;
             return SlotAuth::Yes(None);
+        }
+        if !self.ephemeral.cfg.player_side_allowed(slot_side)
+            || !self.ephemeral.cfg.player_side_allowed(player.side)
+        {
+            return SlotAuth::PlayerSideLocked(slot_side);
         }
         if slot_side != player.side {
             if self.ephemeral.cfg.lock_sides {
@@ -1164,6 +1175,9 @@ impl Db {
             if slot.is_spectator() {
                 return SlotAuth::Yes(None);
             }
+            if !self.ephemeral.cfg.player_side_allowed(sifo.side) {
+                return SlotAuth::PlayerSideLocked(sifo.side);
+            }
             return SlotAuth::NotRegistered(sifo.side);
         }
         let objective = match self.persisted.objectives.get(&sifo.objective) {
@@ -1179,6 +1193,11 @@ impl Db {
             }
         };
         let player_side = self.persisted.players.get(ucid).unwrap().side;
+        if !self.ephemeral.cfg.player_side_allowed(player_side)
+            || !self.ephemeral.cfg.player_side_allowed(sifo.side)
+        {
+            return SlotAuth::PlayerSideLocked(sifo.side);
+        }
         if objective.owner != player_side {
             return SlotAuth::ObjectiveNotOwned(player_side);
         }
@@ -1284,7 +1303,55 @@ impl Db {
             }
         }
         super::ai_air::extend_active_owner_locks_for_player(self, &ucid);
+        self.enforce_player_side_for(&ucid);
         self.campaign_on_connect(ucid, Utc::now());
+    }
+
+    /// Move persisted players off coalitions closed by CFG `player_sides`.
+    pub fn enforce_player_sides(&mut self) {
+        let Some(target) = self.ephemeral.cfg.sole_player_side() else {
+            return;
+        };
+        let movers: Vec<Ucid> = (&self.persisted.players)
+            .into_iter()
+            .filter(|(_, p)| p.side != target)
+            .map(|(id, _)| *id)
+            .collect();
+        for ucid in movers {
+            self.move_player_to_allowed_side(&ucid, target);
+        }
+    }
+
+    fn enforce_player_side_for(&mut self, ucid: &Ucid) {
+        let Some(target) = self.ephemeral.cfg.sole_player_side() else {
+            return;
+        };
+        let needs_move = self
+            .persisted
+            .players
+            .get(ucid)
+            .is_some_and(|p| p.side != target);
+        if needs_move {
+            self.move_player_to_allowed_side(ucid, target);
+        }
+    }
+
+    fn move_player_to_allowed_side(&mut self, ucid: &Ucid, target: Side) {
+        let Some(player) = self.persisted.players.get_mut_cow(ucid) else {
+            return;
+        };
+        if player.side == target {
+            return;
+        }
+        let from = player.side;
+        player.side = target;
+        info!("player_sides: moved {ucid} from {from:?} to {target:?}");
+        self.ephemeral.stat(Stat::Sideswitch {
+            id: *ucid,
+            side: target,
+        });
+        self.campaign_on_sideswitch(*ucid, target);
+        self.ephemeral.dirty();
     }
 
     pub fn register_player(&mut self, ucid: Ucid, name: String, side: Side) -> Result<(), RegErr> {
@@ -1292,6 +1359,9 @@ impl Db {
             Some(p) if p.side != side => Err(RegErr::AlreadyRegistered(p.side_switches, p.side)),
             Some(_) => Err(RegErr::AlreadyOn(side)),
             None => {
+                if !self.ephemeral.cfg.player_side_allowed(side) {
+                    return Err(RegErr::SideNotAllowed(side));
+                }
                 let points = self
                     .ephemeral
                     .cfg
@@ -1337,6 +1407,9 @@ impl Db {
     }
 
     pub fn force_sideswitch_player(&mut self, ucid: &Ucid, side: Side) -> Result<()> {
+        if !self.ephemeral.cfg.player_side_allowed(side) {
+            bail!("player_sides does not allow {side:?}");
+        }
         let player = maybe_mut!(self.persisted.players, ucid, "no such player")?;
         player.side = side;
         self.ephemeral.stat(Stat::Sideswitch { id: *ucid, side });
@@ -1346,6 +1419,9 @@ impl Db {
     }
 
     pub fn sideswitch_player(&mut self, ucid: &Ucid, side: Side) -> Result<(), &'static str> {
+        if !self.ephemeral.cfg.player_side_allowed(side) {
+            return Err("this campaign does not allow players on that coalition");
+        }
         match self.persisted.players.get_mut_cow(ucid) {
             None => Err(
                 "You are not registered. Select Blue or Red in the DCS lobby, then occupy a slot.",

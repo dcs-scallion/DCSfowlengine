@@ -15,14 +15,14 @@ for more details.
 */
 
 use bfprotocols::fowl_miz_export::FowlMizExport;
-use compact_str::format_compact;
 use dcso3::{
-    env::miz::{GroupId, UnitId},
-    net::{DcsLuaEnvironment, Net, SlotId},
+    coalition::Side,
+    env::miz::UnitId,
+    net::SlotId,
     trigger::Trigger,
     MizLua,
 };
-use log::{debug, info, warn};
+use log::{debug, warn};
 use std::sync::Arc;
 
 pub fn play_unit(export: &FowlMizExport, lua: MizLua, key: &str, unit: UnitId) {
@@ -40,57 +40,6 @@ pub fn play_unit(export: &FowlMizExport, lua: MizLua, key: &str, unit: UnitId) {
     }
 }
 
-fn sound_path_safe(path: &str) -> bool {
-    !path.contains('"') && !path.contains('\n') && !path.contains('\\')
-}
-
-fn dostring_mission(lua: MizLua, chunk: &str) -> bool {
-    match Net::singleton(lua).and_then(|n| {
-        n.dostring_in(DcsLuaEnvironment::Mission, chunk.into())
-    }) {
-        Ok(ret) => {
-            let ret_s = ret.as_str();
-            if !ret_s.is_empty() && ret_s != "nil" {
-                info!("mission dostring returned: {ret_s}");
-            }
-            true
-        }
-        Err(e) => {
-            warn!("mission dostring failed: {e:?}");
-            false
-        }
-    }
-}
-
-/// Hooks have no `trigger.action`. Use dostring_in("mission") while player still occupies.
-/// outSoundForGroup with the player's own miz_gid is reliable; outSoundForUnit is broken in MP.
-pub fn play_life_return_from_hooks(
-    export: &FowlMizExport,
-    lua: MizLua,
-    group: GroupId,
-) -> bool {
-    let Some(path) = export.sounds_player.get("life_return") else {
-        warn!("life_return missing from fowl export sounds_player");
-        return false;
-    };
-    if !sound_path_safe(path) {
-        warn!("life_return path rejected: {path}");
-        return false;
-    }
-    let chunk = format_compact!(
-        "trigger.action.outSoundForGroup({}, \"{}\")",
-        group.inner(),
-        path
-    );
-    let ok = dostring_mission(lua, &chunk);
-    if ok {
-        info!("life_return outSoundForGroup({}) via mission bridge", group.inner());
-    } else {
-        warn!("life_return dostring_in failed for group {}", group.inner());
-    }
-    ok
-}
-
 pub fn play_player(export: &FowlMizExport, lua: MizLua, key: &str, slot: &SlotId) {
     let Some(unit) = slot.as_unit_id() else {
         return;
@@ -98,7 +47,7 @@ pub fn play_player(export: &FowlMizExport, lua: MizLua, key: &str, slot: &SlotId
     play_unit(export, lua, key, unit);
 }
 
-pub fn play_group(export: &FowlMizExport, lua: MizLua, key: &str, group: GroupId) {
+pub fn play_coalition(export: &FowlMizExport, lua: MizLua, key: &str, side: Side) {
     let Some(path) = export.sounds_player.get(key) else {
         return;
     };
@@ -108,8 +57,8 @@ pub fn play_group(export: &FowlMizExport, lua: MizLua, key: &str, group: GroupId
     let Ok(action) = trigger.action() else {
         return;
     };
-    if let Err(e) = action.out_sound_for_group(group, path.clone().into()) {
-        debug!("sound {key} for group skipped: {e:?}");
+    if let Err(e) = action.out_sound_for_coalition(side, path.clone().into()) {
+        debug!("sound {key} for {side:?} skipped: {e:?}");
     }
 }
 
@@ -131,6 +80,36 @@ pub fn play_all(export: &FowlMizExport, lua: MizLua, key: &str) {
     if let Err(e) = action.out_sound(path.clone().into()) {
         warn!("sound {key} ({path}) for all failed: {e:?}");
     }
+}
+
+/// Play a miz-relative sound for everyone via mission `trigger.action.outSound`.
+pub fn play_out_sound_path(lua: MizLua, path: &str) -> bool {
+    let Ok(trigger) = Trigger::singleton(lua) else {
+        return false;
+    };
+    let Ok(action) = trigger.action() else {
+        return false;
+    };
+    match action.out_sound(path.into()) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("outSound({path}) failed: {e:?}");
+            false
+        }
+    }
+}
+
+/// Resolve `sounds_player` key; play now if mission `trigger` exists, else `None` (caller queues).
+pub fn resolve_player_key_out_sound<'a>(
+    export: &'a FowlMizExport,
+    lua: MizLua,
+    key: &str,
+) -> Option<&'a str> {
+    let path = export.sounds_player.get(key)?;
+    if play_out_sound_path(lua, path) {
+        return None;
+    }
+    Some(path.as_str())
 }
 
 pub fn play_player_export(export: &Arc<FowlMizExport>, lua: MizLua, key: &str, slot: &SlotId) {

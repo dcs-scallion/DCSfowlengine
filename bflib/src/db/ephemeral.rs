@@ -49,6 +49,9 @@ use bfprotocols::{
 };
 use chrono::prelude::*;
 use compact_str::{CompactString, format_compact};
+
+/// Top-right panel time for the exhausted dashboard-join notice.
+const WEB_LINK_PANEL_SECS: i64 = 30;
 use dcso3::{
     MizLua, Position3, String, Vector2,
     airbase::ClassAirbase,
@@ -162,8 +165,10 @@ pub struct Ephemeral {
         FxHashMap<dcso3::net::SlotId, (ObjectiveId, i64)>,
     pub(super) global_pad_templates: FxHashSet<String>,
     force_to_spectators: BTreeMap<DateTime<Utc>, SmallVec<[Ucid; 1]>>,
-    /// Delayed public Server chat (e.g. web-link free-joins after DCSServerBot greetings).
-    pending_server_chat: BTreeMap<DateTime<Utc>, SmallVec<[CompactString; 2]>>,
+    /// Delayed public Server chat (e.g. web-link reminders after DCSServerBot greetings).
+    pending_server_chat: BTreeMap<DateTime<Utc>, SmallVec<[(CompactString, bool); 2]>>,
+    /// Join/leave/switch sounds queued from hooks (no `trigger`); flushed on mission tick.
+    pending_out_sounds: VecDeque<std::string::String>,
     /// Last successful bfdb web-link sync/mark. Gate is fail-open when missing or stale.
     pub(super) web_link_last_sync: Option<DateTime<Utc>>,
     /// Ejected pilot DCS unit id -> owning player (CSAR).
@@ -267,8 +272,8 @@ pub struct Ephemeral {
     pub(super) pending_deslot_weapon_fix: Vec<(DateTime<Utc>, ObjectiveId, Vec<(String, u32)>)>,
     /// Aircraft inst snapshot when MP slot change (FO/observer) overwrites `current_slot` before LeaveUnit.
     pub(super) pending_aircraft_deslot: FxHashMap<dcso3::net::SlotId, super::player::InstancedPlayer>,
-    /// `life_return` already played at TryChangeSlot (player still in aircraft).
-    pub(super) life_return_sound_played: FxHashSet<Ucid>,
+    /// `life_return` queued at TryChangeSlot; played to coalition after deslot.
+    pub(super) pending_life_return_sound: FxHashMap<Ucid, Side>,
     /// Crate arty unpack or repair/rearm: grant `free_billable_ammo = full` on spawn cache.
     pub(super) grant_free_billable_on_spawn: FxHashSet<GroupId>,
     /// Airframe loss: delayed destroy of dumped ED cargo `(due, ucid, wreck_x, wreck_y)`.
@@ -329,6 +334,7 @@ impl Default for Ephemeral {
             global_pad_templates: FxHashSet::default(),
             force_to_spectators: BTreeMap::default(),
             pending_server_chat: BTreeMap::default(),
+            pending_out_sounds: VecDeque::default(),
             web_link_last_sync: None,
             csar_pilot_unit: FxHashMap::default(),
             pending_csar_pilot_destroy: Vec::default(),
@@ -390,7 +396,7 @@ impl Default for Ephemeral {
             pending_deslot_airframe_fix: Vec::default(),
             pending_deslot_weapon_fix: Vec::default(),
             pending_aircraft_deslot: FxHashMap::default(),
-            life_return_sound_played: FxHashSet::default(),
+            pending_life_return_sound: FxHashMap::default(),
             grant_free_billable_on_spawn: FxHashSet::default(),
             pending_airframe_loss_dynamic_cargo: Vec::default(),
             sync_to_equipment_credit: FxHashMap::default(),
@@ -1092,9 +1098,17 @@ impl Ephemeral {
             .push(ucid.clone())
     }
 
-    /// Queue a public Server chat line to send at/after `when`.
-    pub fn schedule_server_chat(&mut self, when: DateTime<Utc>, msg: CompactString) {
-        self.pending_server_chat.entry(when).or_default().push(msg);
+    /// Queue a public Server chat line; `panel` also shows the top-right notice.
+    pub fn schedule_server_chat_panel(
+        &mut self,
+        when: DateTime<Utc>,
+        msg: CompactString,
+        panel: bool,
+    ) {
+        self.pending_server_chat
+            .entry(when)
+            .or_default()
+            .push((msg, panel));
     }
 
     /// Emit due delayed Server chat lines.
@@ -1102,10 +1116,21 @@ impl Ephemeral {
         let keep = self.pending_server_chat.split_off(&now);
         let due = mem::replace(&mut self.pending_server_chat, keep);
         for (_, msgs) in due {
-            for msg in msgs {
+            for (msg, panel) in msgs {
+                if panel {
+                    self.msgs.panel_to_all(WEB_LINK_PANEL_SECS, false, msg.clone());
+                }
                 self.msgs.send(crate::msgq::MsgTyp::Chat(None), msg);
             }
         }
+    }
+
+    pub fn queue_out_sound(&mut self, path: std::string::String) {
+        self.pending_out_sounds.push_back(path);
+    }
+
+    pub fn take_pending_out_sounds(&mut self) -> VecDeque<std::string::String> {
+        mem::take(&mut self.pending_out_sounds)
     }
 
     pub(super) fn reserve_player_spawn_pad(
@@ -1187,7 +1212,7 @@ impl Ephemeral {
                     error!("players_by_slot ucid mismatch {expected_ucid} vs {ucid} in slot {slot}")
                 }
             }
-            self.life_return_sound_played.remove(&ucid);
+            self.pending_life_return_sound.remove(&ucid);
             info!("deslotting player {ucid}");
             if let Some(player) = per.players.get(&ucid) {
                 if !player.changing_slots && !player.jtac_or_spectators {

@@ -542,9 +542,11 @@ fn on_player_try_connect(
     ctx.db.player_connected(ucid, name.clone());
     if let Some(msg) = ctx.db.web_link_on_connect(&ucid, name.as_str()) {
         // After DCSServerBot greetings (restart / unmatched -linkme), typically ~same second.
-        ctx.db.ephemeral.schedule_server_chat(
+        let panel = ctx.db.web_link_blocks_aircraft(&ucid);
+        ctx.db.ephemeral.schedule_server_chat_panel(
             Utc::now() + Duration::seconds(WEB_LINK_CONNECT_MSG_DELAY_SECS),
             msg,
+            panel,
         );
     }
     let side = ctx.db.player(&ucid).map(|p| p.side).filter(|s| matches!(s, Side::Blue | Side::Red));
@@ -628,6 +630,12 @@ fn process_slot_rejection(ctx: &mut Context, id: PlayerId, ucid: Ucid, rej: Slot
             };
             ctx.db.ephemeral.msgs().send(MsgTyp::Chat(Some(id)), msg);
         }
+        SlotAuth::PlayerSideLocked(side) => {
+            ctx.db.ephemeral.msgs().send(
+                MsgTyp::Chat(Some(id)),
+                format_compact!("this campaign does not allow players on the {side:?} coalition"),
+            );
+        }
         SlotAuth::WebLinkRequired => {
             let url = ctx.db.ephemeral.cfg.web_link_dashboard_url.as_str();
             let pname = ctx
@@ -636,8 +644,9 @@ fn process_slot_rejection(ctx: &mut Context, id: PlayerId, ucid: Ucid, rej: Slot
                 .map(|p| p.name.as_str())
                 .unwrap_or("Pilot");
             let msg = format_compact!(
-                "{pname}, Aircraft locked — free joins used up. Link first: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE. Combined Arms still OK."
+                "{pname}, Aircraft slots need a Dashboard account. Link first: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE. Combined Arms still OK."
             );
+            ctx.db.ephemeral.msgs().panel_to_all(30, false, msg.clone());
             ctx.db.ephemeral.msgs().send(MsgTyp::Chat(None), msg);
         }
         SlotAuth::NotRegistered(_) => warn!("unexpected NotRegistered"),
@@ -674,15 +683,15 @@ fn try_occupy_slot(
             process_slot_rejection(ctx, id, ifo.ucid, rej);
             return Ok(false);
         }
-        // Sound must play here: LeaveUnit is after the player left the aircraft.
-        ctx.db.play_life_return_while_in_aircraft(miz, &ifo.ucid);
+        // Queue here: LeaveUnit is after the player left the aircraft.
+        ctx.db.stash_life_return_sound(&ifo.ucid);
     }
     match ctx.db.try_occupy_slot(miz, now, side, slot, &ifo.ucid) {
         SlotAuth::NotRegistered(side) => {
             let name = ifo.name.clone();
             match ctx.db.register_player(ifo.ucid, name.clone(), side) {
                 Ok(()) => {
-                    chatcmd::register_success(ctx, id, name, side);
+                    chatcmd::register_success(ctx, miz, id, name, side);
                     try_occupy_slot(ctx, lua, id, ifo, side, slot)
                 }
                 Err(RegErr::AlreadyRegistered(_, _)) => {
@@ -697,6 +706,10 @@ fn try_occupy_slot(
                         "{:?} try_occupy_slot says NotRegistered but register_player says AlreadyOn",
                         ifo.ucid
                     );
+                    Ok(false)
+                }
+                Err(RegErr::SideNotAllowed(side)) => {
+                    process_slot_rejection(ctx, id, ifo.ucid, SlotAuth::PlayerSideLocked(side));
                     Ok(false)
                 }
             }
@@ -1630,9 +1643,6 @@ fn on_event(lua: MizLua, ev: Event) -> Result<()> {
                         Some(exist && alive)
                     })
                     .unwrap_or(false);
-                let ca_unit_id = Unit::get_instance(lua, &ca_oid)
-                    .ok()
-                    .and_then(|u| u.id().ok());
                 if let Some((ucid, returned)) =
                     ctx.db.on_combined_arms_leave(&ca_oid, ca_return_life)
                 {
@@ -1644,9 +1654,7 @@ fn on_event(lua: MizLua, ev: Event) -> Result<()> {
                             msg.push_str(&l);
                         }
                         ctx.db.ephemeral.panel_to_player(&ctx.db.persisted, 10, &ucid, msg);
-                        if let Some(unit_id) = ca_unit_id {
-                            ctx.db.play_sound_unit(lua, "life_return", unit_id);
-                        }
+                        schedule_life_return_coalition_sound(lua, ucid);
                     }
                 }
                 match ctx.db.player_left_unit(lua, start_ts, &initiator) {
@@ -1670,24 +1678,14 @@ fn on_event(lua: MizLua, ev: Event) -> Result<()> {
                                 }
                             }
                         }
-                        // Prefer sound already played at TryChangeSlot while occupied.
-                        // Fallback: outSoundForGroup(miz_gid) — unit is AI-controlled here.
-                        if !ctx.db.life_return_sound_already_played(&ucid) {
-                            if let Some(miz_gid) = ctx
-                                .db
-                                .ephemeral
-                                .get_slot_info(&slot)
-                                .map(|sifo| sifo.miz_gid)
-                            {
-                                ctx.db.play_sound_group(lua, "life_return", miz_gid);
-                            }
-                        }
+                        schedule_life_return_coalition_sound(lua, ucid);
                         if let Some((ucid, slot)) = deslot {
                             ctx.db.player_deslot_slot(&ucid, &slot);
                         }
                     }
                     Ok((_, None, deslot)) => {
                         if let Some((ucid, slot)) = &deslot {
+                            ctx.db.clear_pending_life_return_sound(ucid);
                             maybe_warn_life_not_returned(ctx, lua, *ucid, slot);
                         }
                         if let Some((ucid, slot)) = deslot {
@@ -2240,6 +2238,43 @@ fn lives(
 const LIFE_TAKEN_SOUND_DELAY_SECS: f32 = 4.5;
 /// Let Birth finish before life-taken panel (keeps DCS cockpit switch responsive).
 const LIFE_TAKEN_UI_DELAY_SECS: f32 = 0.25;
+/// Play after the player has left the airframe; coalition sound is not slot-bound.
+const LIFE_RETURN_SOUND_DELAY_SECS: f32 = 0.5;
+
+fn schedule_life_return_coalition_sound(lua: MizLua, ucid: Ucid) {
+    let ctx = unsafe { Context::get_mut() };
+    ctx.db.clear_pending_life_return_sound(&ucid);
+    let Some(side) = ctx.db.player(&ucid).map(|p| p.side) else {
+        return;
+    };
+    if !matches!(side, Side::Blue | Side::Red) {
+        return;
+    }
+    let play_now = |lua: MizLua, side: Side| {
+        let ctx = unsafe { Context::get_mut() };
+        ctx.db.play_sound_coalition(lua, "life_return", side);
+        info!("life_return sound played for {ucid} ({side:?} coalition)");
+    };
+    let Ok(timer) = Timer::singleton(lua) else {
+        play_now(lua, side);
+        return;
+    };
+    let Ok(now) = timer.get_time() else {
+        play_now(lua, side);
+        return;
+    };
+    if timer
+        .schedule_function(now + LIFE_RETURN_SOUND_DELAY_SECS, mlua::Value::Nil, move |lua, _, _| {
+            let ctx = unsafe { Context::get_mut() };
+            ctx.db.play_sound_coalition(lua, "life_return", side);
+            info!("life_return sound played for {ucid} ({side:?} coalition)");
+            Ok(None)
+        })
+        .is_err()
+    {
+        play_now(lua, side);
+    }
+}
 
 fn schedule_life_taken_ui(lua: MizLua, slot: SlotId, typ: Option<LifeType>) -> Result<()> {
     let timer = Timer::singleton(lua)?;
@@ -2349,7 +2384,7 @@ fn message_life(
     let play_life_return = msg.starts_with("LIFE RETURNED");
     ctx.db.ephemeral.msgs().panel_to_unit(10, false, uid, msg);
     if play_life_return {
-        ctx.db.play_sound_player(lua, "life_return", slot);
+        schedule_life_return_coalition_sound(lua, ucid);
     }
     Ok(())
 }
@@ -2593,24 +2628,14 @@ fn handle_player_leave_unit_no_initiator(
                         }
                     }
                 }
-                // Prefer sound already played at TryChangeSlot while occupied.
-                // Fallback: outSoundForGroup(miz_gid) — unit is AI-controlled here.
-                if !ctx.db.life_return_sound_already_played(&ucid) {
-                    if let Some(miz_gid) = ctx
-                        .db
-                        .ephemeral
-                        .get_slot_info(&slot)
-                        .map(|sifo| sifo.miz_gid)
-                    {
-                        ctx.db.play_sound_group(lua, "life_return", miz_gid);
-                    }
-                }
+                schedule_life_return_coalition_sound(lua, ucid);
                 if let Some((ucid, slot)) = deslot {
                     ctx.db.player_deslot_slot(&ucid, &slot);
                 }
             }
             Ok((_, None, deslot)) => {
                 if let Some((ucid, slot)) = deslot {
+                    ctx.db.clear_pending_life_return_sound(&ucid);
                     ctx.db.player_deslot_slot(&ucid, &slot);
                 }
             }
@@ -2981,6 +3006,8 @@ fn run_timed_events(
     let perf = Arc::make_mut(&mut unsafe { Perf::get_mut() }.inner);
     let net = Net::singleton(lua)?;
     let _act = Trigger::singleton(lua)?.action()?;
+    // Hooks queue join/leave/switch sounds; play here where `trigger` exists.
+    ctx.db.flush_pending_out_sounds(lua);
     force_players_to_spectators(ctx, &net, ts);
     match ctx.db.update_unit_positions_incremental(lua, ts, ctx.last_unit_position) {
         Err(e) => error!("could not update unit positions {e}"),
@@ -3350,9 +3377,11 @@ fn delayed_init_miz(lua: MizLua) -> Result<()> {
         ctx.db.ephemeral.msgs().send(MsgTyp::Chat(Some(id)), welcome);
         // Status only — do not bump free joins on mission-load reconnect.
         if let Some(msg) = ctx.db.web_link_status_hint(&ucid, name.as_str()) {
-            ctx.db.ephemeral.schedule_server_chat(
+            let panel = ctx.db.web_link_blocks_aircraft(&ucid);
+            ctx.db.ephemeral.schedule_server_chat_panel(
                 Utc::now() + Duration::seconds(WEB_LINK_CONNECT_MSG_DELAY_SECS),
                 msg,
+                panel,
             );
         }
     }
@@ -3377,14 +3406,21 @@ fn on_mission_load_end(_lua: HooksLua) -> Result<()> {
     Ok(())
 }
 
-fn on_player_disconnect(_: HooksLua, id: PlayerId) -> Result<()> {
+fn on_player_disconnect(lua: HooksLua, id: PlayerId) -> Result<()> {
     info!("onPlayerDisconnect({id})");
     let start_ts = Utc::now();
     let ctx = unsafe { Context::get_mut() };
     if let Some(ifo) = ctx.connected.player_disconnected(id) {
         info!("deslotting disconnected player {}", ifo.ucid);
+        let leave = ctx.db.player(&ifo.ucid).and_then(|p| {
+            matches!(p.side, Side::Blue | Side::Red)
+                .then(|| (p.name.clone(), p.side))
+        });
         cancel_airborne_deslot_penalty(ctx, &ifo.ucid);
-        ctx.db.player_disconnected(&ifo.ucid)
+        ctx.db.player_disconnected(&ifo.ucid);
+        if let Some((name, side)) = leave {
+            chatcmd::announce_player_leave(ctx, MizLua::from_env(lua), name, side);
+        }
     }
     record_perf(
         &mut Arc::make_mut(&mut unsafe { Perf::get_mut() }.inner).dcs_hooks,
