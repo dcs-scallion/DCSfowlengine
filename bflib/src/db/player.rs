@@ -82,6 +82,15 @@ pub enum SlotAuth {
 /// Silent unlinked connects before the dashboard chat reminder starts.
 const WEB_LINK_CHAT_AFTER_JOINS: u32 = 3;
 
+pub(crate) fn dashboard_link_steps(url: &str) -> CompactString {
+    let url = url.trim();
+    if url.is_empty() {
+        format_compact!("Register or Login → copy claim code → DCS chat: -linkme CODE")
+    } else {
+        format_compact!("{url} → Register or Login → copy claim code → DCS chat: -linkme CODE")
+    }
+}
+
 /// Persisted dashboard link / free-join counter per UCID.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WebLinkGate {
@@ -934,7 +943,7 @@ impl Db {
         if self.ephemeral.cfg.admins.contains_key(ucid) {
             return None;
         }
-        let url = self.ephemeral.cfg.web_link_dashboard_url.as_str();
+        let link = dashboard_link_steps(self.ephemeral.cfg.web_link_dashboard_url.as_str());
         let (linked, used) = match self.persisted.web_link_gates.get(ucid) {
             Some(g) => (g.linked, g.free_joins_used),
             None => (false, 0),
@@ -948,11 +957,11 @@ impl Db {
                 return None;
             }
             Some(format_compact!(
-                "{player_name}, You may join Attrition {free} times without a Dashboard account. This visit: {used} of {free}. Then link for stats and aircraft access: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE"
+                "{player_name}, You may join Attrition {free} times without a Dashboard account. This visit: {used} of {free}. Then link for stats and aircraft access: {link}"
             ))
         } else {
             Some(format_compact!(
-                "{player_name}, The {free} joins without a Dashboard account are used ({used}/{free}). Aircraft slots need a Dashboard account: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE. Combined Arms still OK."
+                "{player_name}, The {free} joins without a Dashboard account are used ({used}/{free}). Aircraft slots need a Dashboard account: {link}. Combined Arms still OK."
             ))
         }
     }
@@ -2475,6 +2484,28 @@ impl Db {
                         })
                         .unwrap_or(cfg.ground_kill)
                 });
+            // PvP only: AI airframe (not AWACS) pays half air_kill, ceil.
+            let total_points = if self.ephemeral.cfg.sole_player_side().is_none()
+                && matches!(&dead.victim, Who::AI { .. })
+                && dead
+                    .shots
+                    .iter()
+                    .find(|s| !s.target_typ.trim().is_empty())
+                    .and_then(|s| {
+                        self.ephemeral
+                            .cfg
+                            .unit_classification
+                            .get(s.target_typ.as_str())
+                    })
+                    .is_some_and(|tags| {
+                        !tags.contains(UnitTag::AWACS)
+                            && (tags.contains(UnitTag::Aircraft)
+                                || tags.contains(UnitTag::Helicopter))
+                    }) {
+                total_points.div_ceil(2)
+            } else {
+                total_points
+            };
             let pps = (total_points as f32 / hit_by.len() as f32).ceil() as i32;
             let victim_info = match &dead.victim {
                 Who::Player { ucid, unit, .. } => self.persisted.players.get(ucid).map(|p| {

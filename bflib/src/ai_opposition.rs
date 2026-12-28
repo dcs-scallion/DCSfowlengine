@@ -778,7 +778,11 @@ fn tick_reactive(ctx: &mut Context, lua: MizLua, perf: &mut PerfInner, now: Date
             now,
             ai_air::HubSelectMode::OppositionSpawn,
             None,
-            AmbientAiSkill::High,
+            if rotary {
+                cfg.reactive.helo_skill
+            } else {
+                cfg.reactive.cap_skill
+            },
         ) {
             Ok(()) => {
                 let reason = if threat_ok { "threat" } else { "balance" };

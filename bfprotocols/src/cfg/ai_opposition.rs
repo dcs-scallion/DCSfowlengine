@@ -63,6 +63,10 @@ fn default_cap_probability() -> f64 {
     0.5
 }
 
+fn default_reactive_skill() -> AmbientAiSkill {
+    AmbientAiSkill::Good
+}
+
 /// Which ambient mission family to fly (maps to a named `actions` entry).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AmbientMissionKind {
@@ -98,7 +102,7 @@ pub enum AmbientHubKind {
     Carrier,
 }
 
-/// DCS ME AI skill for ambient opposition flight members.
+/// DCS ME AI skill for opposition flight members.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum AmbientAiSkill {
     Average,
@@ -194,6 +198,12 @@ pub struct ReactiveOppositionCfg {
     /// Action key for reactive helo response (e.g. `"attack-helicopters"`).
     #[serde(default)]
     pub helo_action: String,
+    /// AI skill for reactive fixed-wing CAP.
+    #[serde(default = "default_reactive_skill")]
+    pub cap_skill: AmbientAiSkill,
+    /// AI skill for reactive helicopter response.
+    #[serde(default = "default_reactive_skill")]
+    pub helo_skill: AmbientAiSkill,
     #[serde(default = "default_reactive_min_threat")]
     pub min_threat: u32,
     /// Player air balance gap; 0 disables balance scramble.
@@ -223,6 +233,8 @@ impl Default for ReactiveOppositionCfg {
             helo_enabled: true,
             cap_action: String::new(),
             helo_action: String::new(),
+            cap_skill: default_reactive_skill(),
+            helo_skill: default_reactive_skill(),
             min_threat: default_reactive_min_threat(),
             balance_gap: default_balance_gap(),
             trigger_on_known_players: true,

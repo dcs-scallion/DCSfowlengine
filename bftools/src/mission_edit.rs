@@ -18,7 +18,7 @@ use crate::weapon_bridge;
 use crate::MizCmd;
 use anyhow::{bail, Context, Result};
 use bfprotocols::{
-    cfg::{ActionKind, Cfg, Deployable, DeployableKind},
+    cfg::{ActionKind, Cfg, Deployable, DeployableKind, Vehicle},
     fowl_miz_export::{
         ObjectiveCoalitionStock, ObjectiveStockByCoalition, ObjectiveStockItem,
         ObjectiveStockLiquid, ObjectiveWarehouseDefaults,
@@ -13200,6 +13200,256 @@ fn validate_opr_factory_static_counts(
     Ok(())
 }
 
+fn lua_int_value(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(i) => Some(*i),
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn lua_array_tables<'lua>(tbl: &Table<'lua>) -> Result<Vec<Table<'lua>>> {
+    let mut items: Vec<(i64, Table<'lua>)> = Vec::new();
+    for pair in tbl.clone().pairs::<Value, Table>() {
+        let (k, v) = pair?;
+        let Some(idx) = lua_int_value(&k) else {
+            continue;
+        };
+        items.push((idx, v));
+    }
+    items.sort_by_key(|(i, _)| *i);
+    Ok(items.into_iter().map(|(_, t)| t).collect())
+}
+
+fn rewrite_lua_array<'lua>(tbl: &Table<'lua>, items: &[Table<'lua>]) -> Result<()> {
+    let old: Vec<i64> = {
+        let mut keys = Vec::new();
+        for pair in tbl.clone().pairs::<Value, Value>() {
+            let (k, _) = pair?;
+            if let Some(idx) = lua_int_value(&k) {
+                keys.push(idx);
+            }
+        }
+        keys
+    };
+    for k in old {
+        tbl.raw_set(k, Value::Nil)?;
+    }
+    for (i, item) in items.iter().enumerate() {
+        tbl.raw_set((i + 1) as i64, item.clone())?;
+    }
+    Ok(())
+}
+
+fn group_unit_types(group: &Table) -> Result<Vec<StdString>> {
+    let mut types = Vec::new();
+    for unit in group.raw_get::<_, Table>("units")?.pairs::<Value, Table>() {
+        let unit = unit?.1;
+        let typ: String = unit.raw_get("type")?;
+        types.push(StdString::from(typ.as_str()));
+    }
+    Ok(types)
+}
+
+fn coalition_list_has_country(list: &Table, country_id: i64) -> Result<bool> {
+    for pair in list.clone().pairs::<Value, Value>() {
+        let (_, v) = pair?;
+        if lua_int_value(&v) == Some(country_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_neutral_usa_static_groups<'lua>(
+    lua: &'lua Lua,
+    mission: &Miz<'lua>,
+) -> Result<Table<'lua>> {
+    let coalitions: Table = mission
+        .raw_get("coalitions")
+        .context("mission.coalitions missing")?;
+    let usa_id = Country::USA as i64;
+    for side_key in ["blue", "red"] {
+        let list: Table = coalitions
+            .raw_get(side_key)
+            .with_context(|| format_compact!("mission.coalitions.{side_key} missing"))?;
+        if coalition_list_has_country(&list, usa_id)? {
+            bail!(
+                "bftools_neutral_static_units requires USA (id 2) on Neutral; USA is assigned to {side_key}"
+            );
+        }
+    }
+    let neutrals: Table = coalitions
+        .raw_get("neutrals")
+        .context("mission.coalitions.neutrals missing")?;
+    if !coalition_list_has_country(&neutrals, usa_id)? {
+        neutrals.push(usa_id)?;
+    }
+
+    let coa = mission.coalition(Side::Neutral)?;
+    if !coa.contains_key("country")? {
+        coa.raw_set("country", lua.create_table()?)?;
+    }
+    let countries: Table = coa.raw_get("country")?;
+    let mut country: Option<Table> = None;
+    for c in lua_array_tables(&countries)? {
+        let id: Country = c.raw_get("id")?;
+        if id == Country::USA {
+            country = Some(c);
+            break;
+        }
+    }
+    let country = match country {
+        Some(c) => c,
+        None => {
+            let tbl = lua.create_table()?;
+            tbl.raw_set("id", Country::USA)?;
+            tbl.raw_set("name", "USA")?;
+            let mut list = lua_array_tables(&countries)?;
+            list.push(tbl.clone());
+            rewrite_lua_array(&countries, &list)?;
+            tbl
+        }
+    };
+    if !country.contains_key("static")? {
+        let st = lua.create_table()?;
+        st.raw_set("group", lua.create_table()?)?;
+        country.raw_set("static", st)?;
+    } else {
+        let st: Table = country.raw_get("static")?;
+        if !st.contains_key("group")? {
+            st.raw_set("group", lua.create_table()?)?;
+        }
+    }
+    Ok(country.raw_get::<_, Table>("static")?.raw_get("group")?)
+}
+
+/// Move CFG-listed ME statics to Neutral / USA so DCS AI treats them as Neutral.
+fn apply_bftools_neutral_static_units(
+    lua: &'static Lua,
+    base: &LoadedMiz,
+    types: &HashSet<StdString>,
+    fowl_cfg: &Cfg,
+) -> Result<()> {
+    if types.is_empty() {
+        return Ok(());
+    }
+    for typ in types {
+        if typ.trim().is_empty() {
+            bail!("bftools_neutral_static_units contains an empty type name");
+        }
+        if fowl_cfg.objective_static_units.contains_key(typ.as_str()) {
+            bail!(
+                "bftools_neutral_static_units type {typ:?} is also in objective_static_units"
+            );
+        }
+        if fowl_cfg.production_factory_units.contains(typ.as_str()) {
+            bail!(
+                "bftools_neutral_static_units type {typ:?} is also in production_factory_units"
+            );
+        }
+        if !fowl_cfg
+            .unit_classification
+            .contains_key(&Vehicle::from(typ.as_str()))
+        {
+            bail!(
+                "bftools_neutral_static_units type {typ:?} must also be in unit_classification"
+            );
+        }
+    }
+
+    for side in Side::ALL {
+        let coa = base
+            .mission
+            .coalition(side)
+            .with_context(|| format_compact!("neutral statics: coalition {side:?}"))?;
+        let countries: Table = coa
+            .raw_get("country")
+            .with_context(|| format_compact!("neutral statics: {side:?} country list"))?;
+        for country_tbl in lua_array_tables(&countries)
+            .with_context(|| format_compact!("neutral statics: {side:?} countries"))?
+        {
+            for kind in ["plane", "helicopter", "ship", "vehicle"] {
+                let Ok(cat) = country_tbl.raw_get::<_, Table>(kind) else {
+                    continue;
+                };
+                let Ok(groups) = cat.raw_get::<_, Table>("group") else {
+                    continue;
+                };
+                for group in lua_array_tables(&groups).with_context(|| {
+                    format_compact!("neutral statics: {side:?} {kind} groups")
+                })? {
+                    for typ in group_unit_types(&group).context("neutral statics: group units")? {
+                        if types.contains(&typ) {
+                            let name: StdString = group
+                                .raw_get::<_, StdString>("name")
+                                .unwrap_or_else(|_| typ.clone());
+                            bail!(
+                                "bftools_neutral_static_units type {typ:?} found on {kind} group {name:?}; listed types must be ME statics"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dest = ensure_neutral_usa_static_groups(lua, &base.mission)
+        .context("neutral statics: ensure Neutral USA")?;
+    let mut moved: Vec<Table> = Vec::new();
+    for side in Side::ALL {
+        let coa = base.mission.coalition(side)?;
+        let countries: Table = coa.raw_get("country")?;
+        for country_tbl in lua_array_tables(&countries)? {
+            let country_id: Country = country_tbl
+                .raw_get("id")
+                .context("neutral statics: country id")?;
+            if side == Side::Neutral && country_id == Country::USA {
+                continue;
+            }
+            let Ok(static_tbl) = country_tbl.raw_get::<_, Table>("static") else {
+                continue;
+            };
+            let Ok(group_tbl) = static_tbl.raw_get::<_, Table>("group") else {
+                continue;
+            };
+            let mut keep: Vec<Table> = Vec::new();
+            for group in lua_array_tables(&group_tbl)
+                .context("neutral statics: static groups")?
+            {
+                let unit_types =
+                    group_unit_types(&group).context("neutral statics: static units")?;
+                let listed: Vec<&StdString> =
+                    unit_types.iter().filter(|t| types.contains(*t)).collect();
+                if listed.is_empty() {
+                    keep.push(group);
+                    continue;
+                }
+                if listed.len() != unit_types.len() {
+                    let name: StdString = group
+                        .raw_get::<_, StdString>("name")
+                        .unwrap_or_else(|_| StdString::from("static"));
+                    bail!(
+                        "bftools_neutral_static_units: mixed listed/unlisted types in static group {name:?}"
+                    );
+                }
+                moved.push(group);
+            }
+            rewrite_lua_array(&group_tbl, &keep)
+                .context("neutral statics: rewrite source groups")?;
+        }
+    }
+    let mut dest_groups =
+        lua_array_tables(&dest).context("neutral statics: dest USA groups")?;
+    dest_groups.extend(moved.iter().cloned());
+    rewrite_lua_array(&dest, &dest_groups).context("neutral statics: append dest groups")?;
+    info!(
+        "bftools_neutral_static_units: moved {} static group(s) to Neutral USA",
+        moved.len()
+    );
+    Ok(())
+}
+
 /// Each ME static listed in `objective_static_units` must sit only inside OAB/OFO/OLO zones whose
 /// kind letter is listed in that type's CFG `zones` (same rule as `link_objective_statics_from_miz`).
 fn validate_objective_static_units_in_zones(
@@ -14259,6 +14509,12 @@ pub fn run(cfg: &MizCmd) -> Result<()> {
                 "campaign CFG dynamicSpawn_AllowHotStart={}",
                 w.dynamic_spawn_allow_hot_start
             );
+            if !w.bftools_neutral_static_units.is_empty() {
+                info!(
+                    "campaign CFG bftools_neutral_static_units: {:?}",
+                    w.bftools_neutral_static_units
+                );
+            }
             Some(w)
         }
     };
@@ -14310,6 +14566,13 @@ pub fn run(cfg: &MizCmd) -> Result<()> {
         )
         .with_context(|| format_compact!("decoding campaign cfg {:?}", cfg_path))?;
         // Drone fuel must stay as in ME templates; DCS `timeReFuAr` / `LandingReFuAr` will refuel/rearm.
+        let neutral_types: HashSet<StdString> = fowl_cfg
+            .bftools_neutral_static_units
+            .iter()
+            .map(|s| StdString::from(s.as_str()))
+            .collect();
+        apply_bftools_neutral_static_units(lua, &base, &neutral_types, &fowl_cfg)
+            .context("moving bftools_neutral_static_units to Neutral USA")?;
     }
     validate_base_fowl_trigger_zone_names(&base.mission)
         .context("validating Fowl trigger zone names (must match runtime)")?;

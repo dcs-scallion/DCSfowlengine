@@ -1356,7 +1356,7 @@ fn default_web_link_free_joins() -> u32 {
 }
 
 fn default_web_link_dashboard_url() -> String {
-    String::from("https://stats.attrition.cz/")
+    String::from("")
 }
 
 fn default_limited_lives() -> bool {
@@ -2561,6 +2561,9 @@ pub struct Cfg {
     /// ME statics in OFO / OLO / OAB zones (map key = DCS unit type; must be in `unit_classification`).
     #[serde(default)]
     pub objective_static_units: FxHashMap<String, ObjectiveStaticUnitCfg>,
+    /// bftools mission build: ME static types moved to Neutral / USA.
+    #[serde(default)]
+    pub bftools_neutral_static_units: FxHashSet<String>,
     /// The base repair crate
     pub repair_crate: FxHashMap<Side, Crate>,
     /// If the warehouse system is to be used then this should be specified,
@@ -2685,7 +2688,7 @@ pub struct Cfg {
     /// slots. 0 disables the gate. Enforcement is fail-open when bfdb is unreachable.
     #[serde(default = "default_web_link_free_joins")]
     pub web_link_free_joins: u32,
-    /// URL shown in chat when the web-link gate blocks an aircraft slot.
+    /// Dashboard URL in web-link chat. Empty omits the host.
     #[serde(default = "default_web_link_dashboard_url")]
     pub web_link_dashboard_url: String,
     /// how many times a user may switch sides in a given round,

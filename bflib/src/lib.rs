@@ -35,7 +35,7 @@ mod sounds;
 mod spawnctx;
 
 extern crate nalgebra as na;
-use crate::db::player::SlotAuth;
+use crate::db::player::{dashboard_link_steps, SlotAuth};
 use admin::{AdminCommand, AdminResult, run_admin_commands, theatre_slug};
 use anyhow::{anyhow, bail, Context as AnyhowContext, Result};
 use bfprotocols::{
@@ -637,14 +637,14 @@ fn process_slot_rejection(ctx: &mut Context, id: PlayerId, ucid: Ucid, rej: Slot
             );
         }
         SlotAuth::WebLinkRequired => {
-            let url = ctx.db.ephemeral.cfg.web_link_dashboard_url.as_str();
+            let link = dashboard_link_steps(ctx.db.ephemeral.cfg.web_link_dashboard_url.as_str());
             let pname = ctx
                 .connected
                 .get(&id)
                 .map(|p| p.name.as_str())
                 .unwrap_or("Pilot");
             let msg = format_compact!(
-                "{pname}, Aircraft slots need a Dashboard account. Link first: {url} → Register or Login → copy claim code → DCS chat: -linkme CODE. Combined Arms still OK."
+                "{pname}, Aircraft slots need a Dashboard account. Link first: {link}. Combined Arms still OK."
             );
             ctx.db.ephemeral.msgs().panel_to_all(30, false, msg.clone());
             ctx.db.ephemeral.msgs().send(MsgTyp::Chat(None), msg);

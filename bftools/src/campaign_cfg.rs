@@ -72,6 +72,8 @@ pub struct CampaignWarehouseOverlay {
     pub production_factory_units: HashSet<String>,
     /// ME static types in OAB/OFO/OLO zones (`objective_static_units` in campaign CFG).
     pub objective_static_units: HashMap<String, ObjectiveStaticUnitCfg>,
+    /// ME static types moved to Neutral USA at mission build (`bftools_neutral_static_units`).
+    pub bftools_neutral_static_units: HashSet<String>,
     /// Which `default_warehouse_*` keys were missing from the CFG JSON entirely.
     /// This usually indicates a typo in the key name.
     pub missing_default_warehouse_keys: Vec<&'static str>,
@@ -167,6 +169,12 @@ pub fn load_overlay(path: &Path) -> Result<CampaignWarehouseOverlay> {
         .get("objective_static_units")
         .and_then(|n| serde_json::from_value(n.clone()).ok())
         .unwrap_or_default();
+    let bftools_neutral_static_units: HashSet<String> = match v.get("bftools_neutral_static_units") {
+        None => HashSet::new(),
+        Some(n) => serde_json::from_value(n.clone()).context(
+            "bftools_neutral_static_units must be an array of DCS static type names",
+        )?,
+    };
     Ok(CampaignWarehouseOverlay {
         defaults,
         warehouse_multipliers,
@@ -174,6 +182,7 @@ pub fn load_overlay(path: &Path) -> Result<CampaignWarehouseOverlay> {
         campaign_decade,
         production_factory_units,
         objective_static_units,
+        bftools_neutral_static_units,
         missing_default_warehouse_keys,
     })
 }
